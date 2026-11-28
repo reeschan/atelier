@@ -74,7 +74,8 @@ class PageTests(unittest.TestCase):
     self.assertIn('| Mutation (mutation) ' + cells, text)
   on = pages.draft('plan', {**RUN, 'mutation_enabled': True, 'mutation_commands': ['mutmut run', 'mutmut results']})['text']
   self.assertIn('| Mutation | mutmut run、mutmut results |', on)
-  self.assertIn('Mutation: 最後の見直しの後に 1 回、修正の段があれば最後の検査でもう 1 回', on)
+  self.assertIn('Mutation: 最後の見直しの後に 1 回。修正の段が Mutation の対象のファイル（テスト・記録・ロックしたファイル以外）を変えたときだけ、最後の検査でもう 1 回', on)
+  self.assertNotIn('修正の段があれば', on)
   off = pages.draft('plan', {**RUN, 'mutation_enabled': False, 'mutation_reason': '道具が無い'})['text']
   self.assertIn('| Mutation | なし（Mutation を飛ばす）：道具が無い |', off)
   self.assertNotIn('Mutation: 最後', off)

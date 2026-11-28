@@ -143,7 +143,7 @@ A case the worker never sees, for a requirement that has spare cases. The planne
 _Avoid_: hold-out, hold, secret test
 
 **Mutation survivor (生き残り)**:
-A small change (mutant) to a file the run changed that no test caught. The Mutation stage runs once after E2E, and once more in the final check on the files the fix stage changed. Each survivor goes on the retrospective list, where the planner sorts it into one of three: a gap in the requirements (the scenarios miss a behaviour, so the user is asked), a gap in the unit tests (fixed in the fix stage), or equivalent (the mutant behaves like the code, so it is skipped). The template part `mutation` switches it off.
+A small change (mutant) to a file the run changed that no test caught. The Mutation stage runs once after E2E. Each survivor it finds with a location goes on the retrospective list, where the planner sorts it into one of three: a gap in the requirements (the scenarios miss a behaviour, so the user is asked), a gap in the unit tests (fixed in the fix stage, or asked), or equivalent (the mutant behaves like the code, so it is skipped). The final check runs Mutation once more, after that sorting, on the files the fix stage changed; a survivor it finds that the Mutation stage had not found is not sorted but recorded as a leftover (残り) of the run. Mutation is skipped when the run has no mutation command, and the template part `mutation` switches it off.
 _Avoid_: mutant, weak test
 
 ## Routing

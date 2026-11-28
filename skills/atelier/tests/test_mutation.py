@@ -110,6 +110,21 @@ class ChangedFilesTest(unittest.TestCase):
         self.assertNotIn("ignored.py", files)
         self.assertEqual(files, [".gitignore", "real.py"])
 
+    def test_git_names_are_kept_as_git_gives_them(self):
+        write(self.root, " app.py")
+        write(self.root, "app.py")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "two names")
+        base = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"], stdout=subprocess.PIPE, check=True
+        ).stdout.decode().strip()
+        before = mutation.tree_snapshot(self.root)
+        self.assertIn(" app.py", before)
+        self.assertIn("app.py", before)
+        write(self.root, " app.py", "x = 2\n")
+        self.assertEqual(mutation.changed_files(self.root, base), ([" app.py"], ""))
+        self.assertEqual(mutation.changed_since(self.root, before), ([" app.py"], ""))
+
     def test_no_base_commit(self):
         for base in (None, "", "  "):
             files, reason = mutation.changed_files(self.root, base)
@@ -253,6 +268,17 @@ class ReportLineTest(unittest.TestCase):
     def test_survived(self):
         self.assertEqual(
             self.line(result="survived", survivors=3), ["- Mutation: 生き残り 3 件を振り返りの一覧に入れた"]
+        )
+
+    def test_survived_with_count_only_and_an_unreadable_report(self):
+        record, _ = mutation.outcome([
+            {"readable": True, "survivors": [{"file": "a.py", "line": 1}], "count_only": 2},
+            {"readable": False, "reason": "JSON でない", "survivors": [], "count_only": 0},
+        ])
+        self.assertEqual(
+            mutation.report_line({"mutation": record}),
+            ["- Mutation: 生き残り 1 件を振り返りの一覧に入れた（ほかに位置の無い生き残り 2 件は数だけ。"
+             "一部の結果を読めなかった: JSON でない）"],
         )
 
     def test_passed(self):

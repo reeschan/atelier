@@ -86,6 +86,8 @@ def _git(root: Path, *args: str) -> tuple[int, str]:
 
 
 def _norm(path: str) -> str:
+    """A path written by hand or by a tool (a locked file, a report's file name) in git's form. Not for the names git
+    gives with -z: those are kept as they are, so " app.py" and "app.py" stay two files."""
     return str(path).strip().replace("\\", "/").removeprefix("./")
 
 
@@ -116,8 +118,7 @@ def changed_files(root: Path, base_commit: str | None, exclude: Iterable[str] = 
         return [], "git ls-files が失敗したため、変えたファイルを調べられなかった"
     skip = {_norm(e) for e in exclude or [] if str(e).strip()}
     files: list[str] = []
-    for name in [*tracked.split("\0"), *new.split("\0")]:
-        rel = _norm(name)
+    for rel in [*tracked.split("\0"), *new.split("\0")]:
         if not rel or rel in files:
             continue
         if rel.startswith(RECORD_PREFIX) or rel in skip or plan.is_test_file(rel):
@@ -310,7 +311,8 @@ def report_line(run: dict[str, Any]) -> list[str]:
     """The report's line for the run's mutation record, or [] when the run has none.
 
     run["mutation"] has `result` (passed, survived, unreadable or skipped), `survivors` (the number of survivors)
-    and `reason`. For example "- Mutation: 生き残り 3 件を振り返りの一覧に入れた", "- Mutation: 結果を読めなかった
+    and `reason`. A survived record also shows its `count_only` and `reason` (part of the reports could not be read)
+    after the count. For example "- Mutation: 生き残り 3 件を振り返りの一覧に入れた", "- Mutation: 結果を読めなかった
     （生き残りの数だけ: 2 件）" or "- Mutation: mutation のコマンドが無いため流していない".
     """
     record = run.get("mutation") if isinstance(run, dict) else None
@@ -323,7 +325,14 @@ def report_line(run: dict[str, Any]) -> list[str]:
     if result == "passed":
         return ["- Mutation: 生き残りは無かった"]
     if result == "survived":
-        return [f"- Mutation: 生き残り {count or 0} 件を振り返りの一覧に入れた"]
+        line = f"- Mutation: 生き残り {count or 0} 件を振り返りの一覧に入れた"
+        count_only = record.get("count_only")
+        notes = []
+        if isinstance(count_only, int) and not isinstance(count_only, bool) and count_only > 0:
+            notes.append(f"ほかに位置の無い生き残り {count_only} 件は数だけ")
+        if reason:
+            notes.append(f"一部の結果を読めなかった: {reason}")
+        return [f"{line}（{'。'.join(notes)}）" if notes else line]
     if result == "unreadable":
         if count:
             return [f"- Mutation: 結果を読めなかった（生き残りの数だけ: {count} 件）"]
@@ -356,8 +365,7 @@ def tree_snapshot(root: Path) -> dict[str, str] | None:
     if code:
         return None
     files: dict[str, str] = {}
-    for name in listed.split("\0"):
-        rel = _norm(name)
+    for rel in listed.split("\0"):
         if not rel or rel in files or rel.startswith(SNAPSHOT_SKIP_PREFIX):
             continue
         path = root / rel

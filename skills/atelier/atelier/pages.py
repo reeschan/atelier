@@ -170,7 +170,7 @@ def _estimate(run, pbis):
     base = run.get('estimate')
     text = (str(base) + '（' + text + '）') if base else '（' + text + '）'
     if mutation:
-        text += '。Mutation: 最後の見直しの後に 1 回、修正の段があれば最後の検査でもう 1 回'
+        text += '。Mutation: 最後の見直しの後に 1 回。修正の段が Mutation の対象のファイル（テスト・記録・ロックしたファイル以外）を変えたときだけ、最後の検査でもう 1 回'
     return text
 
 

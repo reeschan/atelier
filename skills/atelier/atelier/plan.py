@@ -876,9 +876,9 @@ def validate_triage(
 ) -> list[str]:
     """Validate an atelier.triage/1 object and return Japanese error strings.
 
-    An item may carry `gap` (requirement_gap, unit_gap or equivalent): a requirement_gap is asked and an equivalent is
-    skipped. When survivor_ids (the items that are mutation survivors) is given, each of them has a gap and no other
-    item does; without it, gaps are only checked for their form.
+    An item may carry `gap` (requirement_gap, unit_gap or equivalent): a requirement_gap is asked, a unit_gap is fixed
+    or asked (never skipped) and an equivalent is skipped. When survivor_ids (the items that are mutation survivors)
+    is given, each of them has a gap and no other item does; without it, gaps are only checked for their form.
 
     expected_ids are the ids of the retrospective list: the result must have each of them once, and no other id.
     An item may carry `unlock` ({"cases", "fix", "requirement"}): the decision takes the lock off those cases, and
@@ -934,6 +934,8 @@ def validate_triage(
                 errors.append(f"{label} の gap は {', '.join(TRIAGE_GAPS)} のいずれかにしてください。")
             elif gap == "requirement_gap" and item.get("decision") != TRIAGE_ASK:
                 errors.append(f"{label} は gap が requirement_gap（要件の穴）なので、decision は ask にしてください。")
+            elif gap == "unit_gap" and item.get("decision") not in (TRIAGE_FIX, TRIAGE_ASK):
+                errors.append(f"{label} は gap が unit_gap（ユニットの穴）なので、decision は fix か ask にしてください。")
             elif gap == "equivalent" and item.get("decision") != TRIAGE_SKIP:
                 errors.append(f"{label} は gap が equivalent（等価）なので、decision は skip にしてください。")
         if survivors is not None and _is_nonempty_str(fid):

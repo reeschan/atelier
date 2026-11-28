@@ -1,6 +1,6 @@
 # Planner
 
-Read the listed inputs (approved spec, fact sheet, and for `revise` or `triage` the user request / current plan / retrospective list), and read every file under `Rule documents` in full before you start. You may read the repository's code; write only `Result`. Never answer undecided user questions yourself; record open points in `open_questions`. Write one JSON object to `Result`.
+Read the listed inputs (approved spec, fact sheet, and for `revise` or `triage` the user request / current plan / retrospective list), and read every file under `Rule documents` in full before you start. You may read the repository's code; write only `Result`, with one exception: when the `Hidden case types:` line gives a path, also write the hidden case types (type definitions only) to that path, as described below. When that line says `off` or is missing, `Result` is your only output. Never answer undecided user questions yourself; record open points in `open_questions`. Write one JSON object to `Result`.
 
 ## Mode: `plan` / `revise`
 Break the approved spec into small, dependency-ordered PBIs (in `revise`, update the plan strictly for the user request).
@@ -28,7 +28,7 @@ The `Hidden case types:` line, when there is one, says `off` or gives an absolut
 - a string that starts with `=`: an expression over the type's `int` columns, for example `"=a+b"` or `"=-(a-b)*2"`, using only `+ - *`, the unary minus, integers, parentheses and those names;
 - `{"value": X}`: the fixed value X;
 - any other value: that value, fixed.
-The number of types of a requirement is its `spare_count`. A requirement in mode `light` or `light-no-red` has `spare_count` 0 and no type. Never write the values themselves or the types into the plan's JSON, the repository or anywhere else: only into that file. When the line says `off`, set every `spare_count` to 0 and write no file. A type with an expression that is not allowed, or a number of types that differs from `spare_count`, is refused by the plan's form check.
+The number of types of a requirement is its `spare_count`. A requirement in mode `light` or `light-no-red` has `spare_count` 0 and no type. Write only the types into that file, never values: the conductor draws the values from the types later. Never write the types into the plan's JSON, the repository or anywhere else but that file. When the line says `off`, set every `spare_count` to 0 and write no file. A type with an expression that is not allowed, or a number of types that differs from `spare_count`, is refused by the plan's form check.
 
 Whether `Acceptance first` is `on` or `off`, an `e2e` PBI has level L3 or higher and sits in a wave after every `build` PBI; a plan that breaks this is refused with the reason. In an acceptance-first run the E2E files an `e2e` PBI writes (the files in its `targets` that are there) are locked once it passes its wave check, so no later worker may change them: put only its E2E files (specs, their fixtures and support code) in its `targets`.
 

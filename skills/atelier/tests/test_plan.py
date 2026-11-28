@@ -243,6 +243,11 @@ class FindingsAndTriageTests(unittest.TestCase):
         self.assertTrue(plan.validate_triage(result(item("S-1", "skip", gap="requirement_gap"))))
         self.assertTrue(plan.validate_triage(result(item("S-1", "fix", gap="equivalent"))))
         self.assertTrue(plan.validate_triage(result(item("S-1", "ask", gap="equivalent"))))
+        # A unit gap is fixed or asked: skipping it would leave a known test gap out of the fix stage and the user's view.
+        skipped_unit_gap = plan.validate_triage(result(item("S-1", "skip", gap="unit_gap")), survivor_ids=["S-1"])
+        self.assertEqual(1, len(skipped_unit_gap))
+        self.assertIn("unit_gap", skipped_unit_gap[0])
+        self.assertEqual([], plan.validate_triage(result(item("F-1", "skip"))))
 
         # A survivor without a gap, and a gap on an item that is not a survivor.
         self.assertTrue(plan.validate_triage(result(item("S-1", "fix")), survivor_ids=["S-1"]))
