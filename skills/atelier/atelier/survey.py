@@ -11,7 +11,7 @@ from typing import Any
 from .template import part_enabled
 
 FIELDS = ('modules', 'layers', 'likely_files', 'tests', 'conventions', 'rule_docs', 'commands', 'review_skills')
-COMMAND_KINDS = ('unit', 'type', 'lint', 'e2e', 'all', 'acceptance')
+COMMAND_KINDS = ('unit', 'type', 'lint', 'e2e', 'all', 'acceptance', 'mutation')
 # Keys each item of these fields carries besides id, text and source.
 EXTRA_KEYS = {'rule_docs': ('path',), 'commands': ('command', 'kind'), 'review_skills': ('name', 'path')}
 
@@ -115,6 +115,59 @@ def decide_acceptance(facts: Any, template: dict | None, is_git: bool) -> dict:
     else:
         return {'enabled': True, 'reason': None, 'commands': commands}
     return {'enabled': False, 'reason': reason, 'commands': []}
+
+
+MUTATION_PLACEHOLDERS = ('{files}', '{report}')
+
+
+def mutation_commands(facts: Any) -> list[str]:
+    """Commands of kind mutation in a fact sheet, in order, without duplicates.
+
+    Only a command that carries both {files} (the files changed) and {report} (where the common JSON report goes)
+    can be run and read; a command without them is left out.
+    """
+    out: list[str] = []
+    for item in (facts.get('commands') if isinstance(facts, dict) else None) or []:
+        if isinstance(item, dict) and item.get('kind') == 'mutation':
+            command = item.get('command')
+            if not isinstance(command, str) or not all(key in command for key in MUTATION_PLACEHOLDERS):
+                continue
+            if command.strip() not in out:
+                out.append(command.strip())
+    return out
+
+
+MUTATION_REASONS = {'template': 'テンプレートで切った', 'not_git': 'git のリポジトリでない', 'no_command': 'mutation のコマンドが無い'}
+HIDDEN_REASONS = {'template': 'テンプレートで切った', 'no_acceptance': '受け入れを先に置かない'}
+
+
+def decide_mutation(facts: Any, template: dict | None, is_git: bool) -> dict:
+    """Decide after the survey whether mutation testing runs: {'enabled', 'reason', 'commands'}.
+
+    It is off when the template turns it off, the work root is not a git repository, or the fact sheet has no mutation command.
+    """
+    commands = mutation_commands(facts)
+    if not part_enabled(template, 'mutation'):
+        reason = MUTATION_REASONS['template']
+    elif not is_git:
+        reason = MUTATION_REASONS['not_git']
+    elif not commands:
+        reason = MUTATION_REASONS['no_command']
+    else:
+        return {'enabled': True, 'reason': None, 'commands': commands}
+    return {'enabled': False, 'reason': reason, 'commands': []}
+
+
+def decide_hidden(template: dict | None, acceptance_enabled: bool) -> dict:
+    """Decide after the survey whether hidden cases are written: {'enabled', 'reason'}.
+
+    It is off when the template turns it off, or acceptance does not go first.
+    """
+    if not part_enabled(template, 'hidden_cases'):
+        return {'enabled': False, 'reason': HIDDEN_REASONS['template']}
+    if not acceptance_enabled:
+        return {'enabled': False, 'reason': HIDDEN_REASONS['no_acceptance']}
+    return {'enabled': True, 'reason': None}
 
 
 def rule_doc_paths(facts: Any) -> list[str]:

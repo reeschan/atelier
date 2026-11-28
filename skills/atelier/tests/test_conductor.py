@@ -721,10 +721,19 @@ class TestConductorSeam1(unittest.TestCase):
             with self.subTest(event=event), self.assertRaises(flow.TransitionError):
                 flow.apply_event(r7, event)
         self.assertEqual("triaging", flow.apply_event(r7, "e2e_done"))
+        # With mutation on and a mutation command, E2E goes to the mutation stage first; it goes to the triage once.
         self.assertEqual(
-            [("running_e2e", "e2e_done", flow.AFTER_E2E)],
+            [("running_e2e", "e2e_done", "running_mutation"), ("running_e2e", "e2e_done", flow.AFTER_E2E)],
             [(t.source, t.event, t.target) for t in flow.TRANSITIONS if t.source == "running_e2e"],
         )
+        self.assertEqual(
+            [("running_mutation", "mutation_done", flow.AFTER_MUTATION)],
+            [(t.source, t.event, t.target) for t in flow.TRANSITIONS if t.source == "running_mutation"],
+        )
+        r8 = state.new_run_state(Path("."), Path("goal.md"), None)
+        r8.update({"state": "running_e2e", "mutation_enabled": True, "mutation_commands": ["mut {files} {report}"]})
+        self.assertEqual("running_mutation", flow.apply_event(r8, "e2e_done"))
+        self.assertEqual("triaging", flow.apply_event(r8, "mutation_done"))
 
     def test_cli_subprocess_utf8_and_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as td:

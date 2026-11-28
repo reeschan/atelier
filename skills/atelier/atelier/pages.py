@@ -80,7 +80,24 @@ def _case_value(values, key):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
-def _scenario_lines(scenarios):
+def toggle_text(enabled, reason):
+    """入り (なし) / 切り (the reason) / 未確認 for a part the caller reports as a flag and a reason."""
+    if enabled is None:
+        return ('未確認', '未確認')
+    return ('入り', 'なし') if enabled else ('切り', reason)
+
+
+def _spare_text(scenario, hidden_cases):
+    """The spare line of one requirement: only the count, never the values or their types."""
+    if hidden_cases is False:
+        return '控え: 使わない'
+    count = scenario.get('spare_count')
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        return '控え: ' + str(count) + ' 件'
+    return '控え: 未確認'
+
+
+def _scenario_lines(scenarios, hidden_cases=None):
     """One block per requirement: normal shows Gherkin and the Examples table; light modes list case ids and test names."""
     if not scenarios:
         return ['なし']
@@ -89,6 +106,7 @@ def _scenario_lines(scenarios):
         mode = scenario.get('mode')
         cases = [c for c in scenario.get('cases') or [] if isinstance(c, dict)]
         lines += ['**' + _cell(scenario.get('id')) + ': ' + _cell(scenario.get('text')) + '（' + _cell(mode) + '）**']
+        lines.append(_spare_text(scenario, hidden_cases))
         if mode == 'normal':
             lines += ['```gherkin', str(scenario.get('gherkin') or '').strip(), '```']
             columns = []
@@ -110,6 +128,15 @@ def step_check_text(enabled, interfaces):
     if not skipped:
         return checked + ' で流す（飛ばす言語なし）'
     return checked + ' で流す（飛ばす言語: ' + stepcheck.skipped_text(skipped) + '）'
+
+
+def mutation_text(enabled, reason, commands):
+    """The Mutation row of the checks table: the commands when on, the reason when off."""
+    if enabled is None:
+        return '未確認'
+    if not enabled:
+        return 'なし（Mutation を飛ばす）' + ('：' + _cell(reason) if reason else '')
+    return '、'.join(_cell(c) for c in commands or []) or '未確認'
 
 
 # The rows of one item of the retrospective list on the fix approval page, in order.
@@ -135,12 +162,16 @@ def _retro_blocks(items):
 
 
 def _estimate(run, pbis):
+    mutation = run.get('mutation_enabled')
     counts = {}
     for pbi in pbis:
         counts[pbi.get('kind') or 'build'] = counts.get(pbi.get('kind') or 'build', 0) + 1
     text = '、'.join(label + ' ' + str(counts.get(kind, 0)) for kind, label in KINDS)
     base = run.get('estimate')
-    return (str(base) + '（' + text + '）') if base else '（' + text + '）'
+    text = (str(base) + '（' + text + '）') if base else '（' + text + '）'
+    if mutation:
+        text += '。Mutation: run が Mutation の対象のファイル（テスト・記録・ロックしたファイル以外）を変えたときだけ、E2E の後に 1 回。修正の段が対象のファイルを変えたときだけ、最後の検査でもう 1 回'
+    return text
 
 
 def draft(kind, run):
@@ -181,7 +212,7 @@ def draft(kind, run):
                 external.append((pbi.get('id'), pbi.get('title'), '送信先は未確認'))
         lines += _table(['PBI', '内容', '難度', '理由', '規則', '経路', 'モード', '種類'], rows)
         if run.get('acceptance_first'):
-            lines += ['', '## シナリオ {span=2}'] + _scenario_lines(scenarios)
+            lines += ['', '## シナリオ {span=2}'] + _scenario_lines(scenarios, run.get('hidden_cases'))
         lines += ['', '## 慎重に扱う候補 {span=2}']
         candidates = [(p.get('id'), p.get('sensitive_reason')) for p in pbis if p.get('sensitive_reason')]
         lines += _table(['PBI', '理由'], candidates) if candidates else ['候補なし']
@@ -193,6 +224,7 @@ def draft(kind, run):
             ('波と直しのあとの検査', '、'.join(run.get('plan_checks') or []) or 'なし（PBI ごとの検査だけ）'),
             ('E2E', '、'.join(run.get('plan_e2e') or []) or 'なし（E2E を飛ばす）'),
             ('ステップ定義の機械の検査', step_check_text(run.get('acceptance_first'), run.get('interfaces'))),
+            ('Mutation', mutation_text(run.get('mutation_enabled'), run.get('mutation_reason'), run.get('mutation_commands'))),
             ('最後の見直し', (review.get('skill', '') + ' ' + review.get('args', '')).strip() + '（呼び出し側がスキルで流す）' if review else '見直し役'),
         ])
         needs = [(pbi.get('id'), need.get('source'), need.get('dest'), need.get('why')) for pbi in pbis for need in (pbi.get('data_needs') or [])]
@@ -200,7 +232,8 @@ def draft(kind, run):
         lines += _table(['PBI', '元（リポジトリの外）', '置き先（リポジトリの中）', '使い道'], needs) + ['', '承認すると、作る前に呼び出し側がこのファイルを置き先へ写します。'] if needs else ['なし']
         enabled = run.get('acceptance_first')
         lines += ['', '## 部品の入り切り {span=2}']
-        lines += _table(['部品', '入り切り', '理由'], [('受け入れを先に置く (acceptance_first)', '未確認' if enabled is None else '入り' if enabled else '切り', '' if enabled is None else 'なし' if enabled else run.get('acceptance_reason'))])
+        parts = [('受け入れを先に置く (acceptance_first)', enabled, run.get('acceptance_reason')), ('控え (hidden_cases)', run.get('hidden_cases'), run.get('hidden_reason')), ('Mutation (mutation)', run.get('mutation_enabled'), run.get('mutation_reason'))]
+        lines += _table(['部品', '入り切り', '理由'], [(name, *toggle_text(flag, reason)) for name, flag, reason in parts])
         lines += ['', '## 役・モデル・テンプレート {span=2}', 'テンプレート: ' + _cell(template.get('name'))]
         labels = {'surveyor': '調べる役', 'interviewer': '仕様を詰める役', 'planner': '計画を決める役', 'reviewer': '見直す役', 'worker_fix': '修正する役'}
         lines += _table(['役', '実行先とモデル'], [(labels.get(k, k), _route([v])) for k, v in roles.items()])

@@ -219,6 +219,42 @@ class FindingsAndTriageTests(unittest.TestCase):
         }
         self.assertTrue(plan.validate_triage(no_reason))
 
+    def test_validate_triage_gap(self) -> None:
+        def result(*items: dict) -> dict:
+            return {"schema": "atelier.triage/1", "items": list(items)}
+
+        def item(fid: str, decision: str, **extra: str) -> dict:
+            return {"id": fid, "decision": decision, "reason": "r", **extra}
+
+        ok = result(
+            item("S-1", "ask", gap="requirement_gap"),
+            item("S-2", "fix", gap="unit_gap"),
+            item("S-3", "ask", gap="unit_gap"),
+            item("S-4", "skip", gap="equivalent"),
+            item("F-1", "fix"),
+        )
+        self.assertEqual([], plan.validate_triage(ok))
+        self.assertEqual([], plan.validate_triage(ok, survivor_ids=["S-1", "S-2", "S-3", "S-4"]))
+        self.assertEqual([], plan.validate_triage(result(item("F-1", "fix"))))
+        self.assertEqual([], plan.validate_triage(result(item("F-1", "fix")), survivor_ids=[]))
+
+        self.assertTrue(plan.validate_triage(result(item("S-1", "ask", gap="other"))))
+        self.assertTrue(plan.validate_triage(result(item("S-1", "fix", gap="requirement_gap"))))
+        self.assertTrue(plan.validate_triage(result(item("S-1", "skip", gap="requirement_gap"))))
+        self.assertTrue(plan.validate_triage(result(item("S-1", "fix", gap="equivalent"))))
+        self.assertTrue(plan.validate_triage(result(item("S-1", "ask", gap="equivalent"))))
+        # A unit gap is fixed or asked: skipping it would leave a known test gap out of the fix stage and the user's view.
+        skipped_unit_gap = plan.validate_triage(result(item("S-1", "skip", gap="unit_gap")), survivor_ids=["S-1"])
+        self.assertEqual(1, len(skipped_unit_gap))
+        self.assertIn("unit_gap", skipped_unit_gap[0])
+        self.assertEqual([], plan.validate_triage(result(item("F-1", "skip"))))
+
+        # A survivor without a gap, and a gap on an item that is not a survivor.
+        self.assertTrue(plan.validate_triage(result(item("S-1", "fix")), survivor_ids=["S-1"]))
+        self.assertTrue(
+            plan.validate_triage(result(item("F-1", "fix", gap="unit_gap")), survivor_ids=["S-1"])
+        )
+
     def test_fix_groups_are_file_disjoint_and_bounded(self) -> None:
         findings = [
             _valid_finding("F-1", file="src/a.py"),
@@ -296,6 +332,44 @@ class PromptContractTests(unittest.TestCase):
             self.assertIn("fix", tri_body)
             self.assertIn("skip", tri_body)
             self.assertIn("ask", tri_body)
+
+    def test_planner_prompt_hidden_case_types_line(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            common = {
+                "spec_path": root / "spec.md",
+                "facts_path": root / "facts.json",
+                "result_path": root / "docs" / "pbi" / "results" / "plan.json",
+            }
+            types = root / "outside" / "types.json"
+            for mode, extra in (("plan", {}), ("revise", {"plan_path": root / "plan.json", "request_text": "x"})):
+                kwargs = {**common, **extra}
+                with_path = plan.planner_prompt(root, mode, hidden_types=types, **kwargs).read_text(encoding="utf-8")
+                self.assertIn(f"Hidden case types: {types.resolve()}", with_path)
+                off = plan.planner_prompt(root, mode, hidden_types=None, **kwargs).read_text(encoding="utf-8")
+                self.assertIn("\nHidden case types: off\n", off)
+                none = plan.planner_prompt(root, mode, **kwargs).read_text(encoding="utf-8")
+                self.assertNotIn("\nHidden case types:", none)
+            for mode, extra in (("triage", {"findings_path": root / "f.json"}), ("acceptance_review", {})):
+                body = plan.planner_prompt(root, mode, hidden_types=types, **common, **extra).read_text(encoding="utf-8")
+                self.assertNotIn("\nHidden case types:", body)
+
+    def test_planner_md_documents_hidden_types_and_gap(self) -> None:
+        text = (Path(plan.__file__).resolve().parent.parent / "prompts" / "planner.md").read_text(encoding="utf-8")
+        for needle in (
+            "Hidden case types:",
+            "atelier.hidden_types/1",
+            "int A..B",
+            "fresh",
+            '{"value": X}',
+            "spare_count",
+            "requirement_gap",
+            "unit_gap",
+            "equivalent",
+            "A requirement gap",
+            "A unit gap",
+        ):
+            self.assertIn(needle, text)
 
     def test_worker_prompt_has_only_g12_and_g13_rules(self) -> None:
         with tempfile.TemporaryDirectory() as d:

@@ -158,7 +158,9 @@ class ExamplesTableTests(unittest.TestCase):
         text = "\n".join(pages._scenario_lines([scenario]))
         self.assertIn('| R1-1 | "" | null | OK | 1 |', text)
         self.assertIn("| R1-2 | x | — | — | — |", text)
-        self.assertNotIn("未確認", text)
+        # The hidden-case count line ("控え: 未確認" without spare_count) is not part of the Examples table.
+        table = "\n".join(line for line in text.splitlines() if line.startswith("|"))
+        self.assertNotIn("未確認", table)
 
 
 class StopExceptionTests(unittest.TestCase):

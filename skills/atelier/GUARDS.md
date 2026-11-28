@@ -36,4 +36,6 @@
 | 修正の段に 2 回入る（SecondFixStage） | `check_invariants`、直す一覧の承認を 1 回だけ通す遷移 | `tests/test_final_check.py::NeverRuleTests::test_a_second_entry_into_the_fix_stage_is_refused`・`test_the_fix_list_cannot_be_approved_a_second_time` |
 | 最後の検査で落ちたものを、もう一度直しに行く（FixAfterFinalCheck） | `check_invariants`、最後の検査から報告への遷移だけを置く | `tests/test_final_check.py::NeverRuleTests::test_going_back_to_the_fix_stage_after_the_final_check_is_refused`・`test_the_final_check_goes_only_to_the_report`、`tests/test_final_check.py::FinalCheckTests::test_a_failed_final_check_is_left_over_and_no_fix_worker_is_launched` |
 | ユーザーに聞かずに、途中で決める役に戻る（ReturnWithoutAsking） | `check_invariants`、問いの状態からだけ計画へ戻る遷移 | `tests/test_flow_rules.py::TestFlowRulesSeam1::test_never_rules` |
+| 控えのフォルダに余計なファイルが残る、または鍵のファイルが違う（鍵の故障） | wave の検査の (4) で控えのファイルを消したあと、フォルダの新しいファイルと鍵のファイルを鍵のコミットと比べる。余計なファイルや違いがあれば、作業者への差し戻しにせず、鍵の故障として wave の検査を止めてユーザーに聞く | `tests/test_hidden_wave.py::HiddenWaveTests::test_a_file_left_in_the_locked_folder_stops_the_check_and_asks_the_user` |
+| Mutation の段に 2 回入る（SecondMutation。最後の検査での 1 回は別に数える） | `check_invariants`、E2E のあとの遷移を 1 回だけ置く | `tests/test_mutation_stage.py::MutationRulesTests::test_entering_the_mutation_stage_twice_is_refused` |
 

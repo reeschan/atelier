@@ -65,6 +65,34 @@ class PageTests(unittest.TestCase):
     self.assertIn('## 部品の入り切り', text)
     self.assertIn(cells, text)
 
+ def test_hidden_and_mutation_rows(self):
+  cases = ((True, None, '| 入り | なし |'), (False, '型が書けない', '| 切り | 型が書けない |'), (None, None, '| 未確認 | 未確認 |'))
+  for enabled, reason, cells in cases:
+   with self.subTest(enabled=enabled):
+    text = pages.draft('plan', {**RUN, 'hidden_cases': enabled, 'hidden_reason': reason, 'mutation_enabled': enabled, 'mutation_reason': reason, 'mutation_commands': ['mutmut run']})['text']
+    self.assertIn('| 控え (hidden_cases) ' + cells, text)
+    self.assertIn('| Mutation (mutation) ' + cells, text)
+  on = pages.draft('plan', {**RUN, 'mutation_enabled': True, 'mutation_commands': ['mutmut run', 'mutmut results']})['text']
+  self.assertIn('| Mutation | mutmut run、mutmut results |', on)
+  self.assertIn('Mutation: run が Mutation の対象のファイル（テスト・記録・ロックしたファイル以外）を変えたときだけ、E2E の後に 1 回。修正の段が対象のファイルを変えたときだけ、最後の検査でもう 1 回', on)
+  self.assertNotIn('修正の段があれば', on)
+  off = pages.draft('plan', {**RUN, 'mutation_enabled': False, 'mutation_reason': '道具が無い'})['text']
+  self.assertIn('| Mutation | なし（Mutation を飛ばす）：道具が無い |', off)
+  self.assertNotIn('Mutation: run が', off)
+  self.assertIn('| Mutation | 未確認 |', pages.draft('plan', RUN)['text'])
+ def test_spare_count_per_requirement(self):
+  scenarios = [{'id': 'R1', 'text': '足せる', 'mode': 'normal', 'gherkin': 'Scenario: a', 'spare_count': 2, 'spare_values': [{'secret': 7}], 'cases': []},
+               {'id': 'R2', 'text': '更新する', 'mode': 'light', 'spare_count': 0, 'cases': []}, {'id': 'R3', 'text': '消す', 'mode': 'light'}]
+  run = {**RUN, 'acceptance_first': True, 'acceptance_reason': None, 'scenarios': scenarios}
+  text = pages.draft('plan', {**run, 'hidden_cases': True})['text']
+  self.assertIn('控え: 2 件', text)
+  self.assertIn('控え: 0 件', text)
+  self.assertIn('控え: 未確認', text)
+  self.assertNotIn('secret', text)
+  self.assertNotIn('控え: 使わない', text)
+  off = pages.draft('plan', {**run, 'hidden_cases': False})['text']
+  self.assertEqual(off.count('控え: 使わない'), 3)
+  self.assertNotIn('2 件', off)
  def test_scenarios_mode_and_kind_columns(self):
   scenarios = [
    {'id': 'R1', 'text': '二つの数を足せる', 'mode': 'normal', 'gherkin': 'Scenario Outline: add\n  Given <a>', 'cases': [{'id': 'R1-1', 'values': {'a': 1, 'sum': 3}, 'pbi': 'PBI-2'}]},

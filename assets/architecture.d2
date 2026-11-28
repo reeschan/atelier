@@ -73,6 +73,12 @@ conductor: "Conductor (conductor.py, no model)" {
   accept: "Acceptance and keys (acceptance_first)\nRed check (JUnit XML), step-definition check,\nlocks, signatures, check after each wave,\nE2E PBI files join the lock,\nre-lock after an unlock fix" {
     class: svc
   }
+  hidden: "Hidden cases (hidden_cases)\nnew values from the types each wave,\na copy of the locked tests, removed after" {
+    class: svc
+  }
+  mutation: "Mutation (mutation)\nafter E2E, and once in the final check\non the files the fix stage changed" {
+    class: svc
+  }
 }
 
 home: "Your home (~/.config/atelier)" {
@@ -134,6 +140,9 @@ gitdir: "<git common dir>/atelier/ (outside the work tree)" {
   retro: "<run>/retro.json\nretrospective list" {
     shape: page
   }
+  hiddendir: "<run>/hidden/\ntypes of hidden cases, check records" {
+    shape: page
+  }
   backlog: "backlog.jsonl\nleftovers, shared by every worktree" {
     shape: page
   }
@@ -181,3 +190,10 @@ conductor.accept -> gitdir.lockcopy: "copy of the lock list"
 conductor.flow -> gitdir.retro: "gather, planner sorts once"
 conductor.flow <-> gitdir.backlog: "leftovers in, open items to the next plan"
 conductor.accept -> home.locks: "sha256"
+cc.roles -> gitdir.hiddendir: "planner writes the types" {style.stroke-dash: 4}
+conductor.flow -> conductor.hidden
+conductor.hidden <-> gitdir.hiddendir: "types in, one line per wave"
+conductor.hidden -> repo.code: "run the hidden copy, check the folder"
+conductor.flow -> conductor.mutation
+conductor.mutation -> repo.code: "mutation command with {files}"
+conductor.mutation -> gitdir.retro: "survivors"

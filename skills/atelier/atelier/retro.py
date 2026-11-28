@@ -3,7 +3,8 @@
 After the final review the run gathers the review's findings, the workers' objections, the run's unresolved items and
 its plan returns, and one light_review item per requirement whose acceptance test is light (light or light-no-red)
 or was left unresolved and run as light, into one list; after E2E, a failed E2E joins it as e2e_failure items (the
-command and the end of its output). Each item has the same fields whatever its kind: id, kind, what, why, tried, state,
+command and the end of its output), and after the mutation stage its survivors join it (add_survivors) as unit_gap
+items with survivor true, a kind the triage replaces with the gap it gives them. Each item has the same fields whatever its kind: id, kind, what, why, tried, state,
 interpretation, options, recommendation, affects (the PBIs and the files) and source (the record it came from). A
 review item also keeps the finding's own fields (file, line, severity, confidence, fix and rule), with the finding's
 kind as `category`.
@@ -630,3 +631,30 @@ def add_e2e_failure(root: Path, run: dict[str, Any]) -> Path:
     dropped = [d for d in body.get("dropped") or [] if isinstance(d, dict)]
     # The dropped review items keep their ids (and stay out of triage), so a new item does not take one of them.
     return write(root, run, _unique_ids(items, reserved=[_str(d.get("id")) for d in dropped]), dropped)
+
+
+def survivor_ids(items: Iterable[dict[str, Any]]) -> list[str]:
+    """The ids of the items that are mutation survivors (survivor true), in list order."""
+    return [_str(i.get("id")) for i in items if isinstance(i, dict) and i.get("survivor") is True]
+
+
+def add_survivors(root: Path, run: dict[str, Any], make: Any, prefix: str = "MU-") -> list[dict[str, Any]]:
+    """Put mutation survivors on the list (written again from the run's kept findings when it is missing), after the
+    items already on it, and return the items put on.
+
+    make(start) gives the survivor items numbered from start (mutation.survivor_items); start is past every <prefix><n>
+    id the list already has, and an id that still clashes with an item or a dropped review item gets a new one.
+    """
+    try:
+        body = load(run)
+    except state.StateError:
+        kept, dropped = collect(run, run.get("findings") or [])
+        body = {"items": kept, "dropped": dropped}
+    items = [i for i in body["items"] if isinstance(i, dict)]
+    dropped = [d for d in body.get("dropped") or [] if isinstance(d, dict)]
+    taken = [_str(i.get("id")) for i in [*items, *dropped]]
+    numbers = [int(t[len(prefix):]) for t in taken if t.startswith(prefix) and t[len(prefix):].isdigit()]
+    added = list(make(max(numbers, default=0) + 1))
+    fresh = _unique_ids(added, reserved=taken)
+    write(root, run, [*items, *fresh], dropped)
+    return fresh

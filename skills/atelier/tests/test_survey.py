@@ -64,6 +64,43 @@ class SurveyTests(unittest.TestCase):
                 self.assertEqual({'source': 'none', 'folder': None, 'reason': 'cache-inside-repo'}, survey.omm_context(root, root / 'cache'))
                 run.assert_not_called()
 
+    def test_mutation_kind_and_commands(self):
+        self.assertIn('mutation', survey.COMMAND_KINDS)
+        obj = self.facts()
+        good = 'tool run {files} --out {report}'
+        obj['commands'] = [
+            {'id': 'a', 'text': 't', 'source': 'x:1', 'command': good, 'kind': 'mutation'},
+            {'id': 'b', 'text': 't', 'source': 'x:1', 'command': good, 'kind': 'mutation'},
+            {'id': 'c', 'text': 't', 'source': 'x:1', 'command': 'tool {files}', 'kind': 'mutation'},
+            {'id': 'd', 'text': 't', 'source': 'x:1', 'command': 'tool {report}', 'kind': 'mutation'},
+            {'id': 'e', 'text': 't', 'source': 'x:1', 'command': good, 'kind': 'unit'},
+        ]
+        self.assertEqual([], survey.validate_facts(obj))
+        self.assertEqual([good], survey.mutation_commands(obj))
+        self.assertEqual([], survey.mutation_commands({}))
+
+    def test_decide_mutation(self):
+        obj = self.facts()
+        obj['commands'] = [{'id': 'a', 'text': 't', 'source': 'x:1', 'command': 'm {files} {report}', 'kind': 'mutation'}]
+        self.assertEqual({'enabled': True, 'reason': None, 'commands': ['m {files} {report}']}, survey.decide_mutation(obj, None, True))
+        off = survey.decide_mutation(obj, {'parts': {'mutation': False}}, True)
+        self.assertEqual({'enabled': False, 'reason': 'テンプレートで切った', 'commands': []}, off)
+        self.assertEqual('git のリポジトリでない', survey.decide_mutation(obj, {'parts': {}}, False)['reason'])
+        none = survey.decide_mutation(self.facts(), None, True)
+        self.assertEqual({'enabled': False, 'reason': 'mutation のコマンドが無い', 'commands': []}, none)
+
+    def test_decide_hidden(self):
+        self.assertEqual({'enabled': True, 'reason': None}, survey.decide_hidden(None, True))
+        self.assertEqual({'enabled': False, 'reason': 'テンプレートで切った'}, survey.decide_hidden({'parts': {'hidden_cases': False}}, True))
+        self.assertEqual({'enabled': False, 'reason': '受け入れを先に置かない'}, survey.decide_hidden({'parts': {}}, False))
+
+    def test_prompt_describes_mutation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            body = survey.survey_prompt(root, root / 'goal.txt', None, {'source': 'none', 'folder': None}).read_text(encoding='utf-8')
+            for text in ('mutation', '{files}', '{report}', 'mutation-testing-report-schema', 'one test file'):
+                self.assertIn(text, body)
+
 
 def git(root, *args, input=None):
     return subprocess.run(['git', '-c', 'commit.gpgsign=false', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=root, check=True,
