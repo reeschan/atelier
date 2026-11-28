@@ -11,7 +11,24 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import acceptance, backlog, flow, guards, interview, locks, pages, plan, record, retro, runners, state, survey, template
+from . import (
+    acceptance,
+    backlog,
+    flow,
+    guards,
+    hidden,
+    interview,
+    locks,
+    mutation,
+    pages,
+    plan,
+    record,
+    retro,
+    runners,
+    state,
+    survey,
+    template,
+)
 
 _PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
@@ -147,9 +164,10 @@ def finish_e2e(run_root: Path, run: dict[str, Any], result: dict[str, Any] | Non
     """The one way on after E2E: passed, failed, or skipped (result None, the plan has no E2E commands).
 
     A failed E2E does not go back to the fix stage: its failed commands and the end of its output become e2e_failure
-    items of the retrospective list. The run then takes the one transition after E2E (flow.AFTER_E2E, the triage); a
+    items of the retrospective list. With mutation on and a mutation command (flow.mutation_due) the run goes to the
+    mutation stage next (make_mutation_check); else it keeps why mutation did not run (mutation.off_record, nothing
+    for a run saved without the survey's decision) and takes the transition to the triage (flow.AFTER_E2E), where a
     list with nothing to sort skips the triage, and with nothing to show either, the fix approval, to the report.
-    A stage between E2E and the triage (the mutation check) goes in here.
     """
     commands = check_commands(run, "e2e")
     if result is None:
@@ -174,13 +192,262 @@ def finish_e2e(run_root: Path, run: dict[str, Any], result: dict[str, Any] | Non
             "output": state.output_tail(str(output)),
         }
         retro.add_e2e_failure(run_root, run)
+    if not flow.mutation_due(run):
+        off = mutation.off_record(run)
+        if off is not None:
+            run["mutation"] = off
     flow.apply_event(run, "e2e_done")
     if run["state"] == "triaging":
         _skip_empty_triage(run)
 
 
+def mutation_excluded(run_root: Path, run: dict[str, Any]) -> list[str]:
+    """The files the mutation command is not given: the locked files and the lock list of a locked run, and the run's
+    goal and spec files when they are in the work tree (they are the run's input, not its code)."""
+    out: list[str] = []
+    kept = run.get("lock") or {}
+    if kept:
+        out += [str(f) for f in kept.get("files") or []]
+        out.append(str(kept.get("list") or locks.LIST_PATH))
+    root = Path(run_root).resolve()
+    for key in ("goal_file", "spec_file"):
+        if not run.get(key):
+            continue
+        try:
+            out.append(Path(str(run[key])).resolve().relative_to(root).as_posix())
+        except (OSError, ValueError):
+            continue
+    return list(dict.fromkeys(out))
+
+
+def make_mutation_check(run_root: Path, run: dict[str, Any]) -> dict[str, Any] | None:
+    """The mutation stage's one check: each mutation command with {files} filled with the files the run changed (from
+    the base commit, without tests, the run's records and the locked files: mutation.changed_files) and {report} with a
+    JSON file under docs/pbi/results/<check id>/, which finish_mutation reads.
+
+    With no file to give it (none changed, they could not be found, or every name has characters a shell would read)
+    no check is made: the stage is skipped with the reason, the run goes on to the triage and None is returned.
+    """
+    commands = [str(c) for c in run.get("mutation_commands") or [] if str(c).strip()]
+    if not flow.mutation_due(run) or not commands:
+        finish_mutation(run_root, run, None, skipped=mutation.off_record(run) or mutation.skip_record(
+            mutation.NO_COMMAND_TEXT, mutation.CAUSE_NO_COMMAND
+        ))
+        return None
+    files, why = mutation.changed_files(run_root, run.get("base_commit"), exclude=mutation_excluded(run_root, run))
+    if why or not files:
+        finish_mutation(run_root, run, None, skipped=mutation.skip_record(why or mutation.NO_FILES_TEXT, mutation.CAUSE_NO_FILES))
+        return None
+    check_id = f"mutation-{run['counters']['launch_seq'] + 1:04d}"
+    results_dir = f"{state.run_dir(Path('.')).as_posix()}/results/{check_id}"
+    filled: list[str] = []
+    reports: list[str] = []
+    left_out: list[str] = []
+    for index, command in enumerate(commands, start=1):
+        report = f"{results_dir}/mutation.json" if len(commands) == 1 else f"{results_dir}/mutation-{index}.json"
+        text, left = mutation.fill_command(command, files, report)
+        left_out += [path for path in left if path not in left_out]
+        filled.append(text)
+        reports.append(report)
+    given = [f for f in files if f not in left_out]
+    if not given:
+        finish_mutation(run_root, run, None, skipped={
+            **mutation.skip_record(mutation.UNSAFE_FILES_TEXT, mutation.CAUSE_NO_FILES), "left_out": left_out,
+        })
+        return None
+    (run_root / results_dir).mkdir(parents=True, exist_ok=True)
+    for report in reports:
+        (run_root / report).unlink(missing_ok=True)
+    return _check_action(
+        run_root, run, "mutation", filled, stage="mutation", mutation={"files": given, "left_out": left_out, "reports": reports}
+    )
+
+
+def finish_mutation(
+    run_root: Path,
+    run: dict[str, Any],
+    result: dict[str, Any] | None,
+    pending: dict[str, Any] | None = None,
+    *,
+    skipped: dict[str, Any] | None = None,
+) -> None:
+    """The mutation stage is over, once: its check is done (result) or it was skipped (skipped, its record).
+
+    The check goes by the JSON reports it wrote (mutation.read_report), whatever the commands' exit codes (a tool may
+    exit non-zero for survivors). Each survivor with a location joins the retrospective list as a unit_gap item with
+    survivor true (retro.add_survivors, ids that clash with no item); an unreadable report adds none and keeps only
+    the number of survivors when it is known. run["mutation"] keeps the result (passed, survived, unreadable or
+    skipped) and the number. The run then goes to the triage, never back to the fix stage: a list with nothing to sort
+    skips it as after E2E.
+    """
+    if skipped is not None or result is None:
+        record = dict(skipped or mutation.skip_record(mutation.NO_COMMAND_TEXT, mutation.CAUSE_NO_COMMAND))
+    else:
+        kept = (pending or {}).get("mutation") or {}
+        reads = [mutation.read_report(run_root / str(report)) for report in kept.get("reports") or []]
+        record, survivors = mutation.outcome(reads)
+        record.update({
+            "check": (pending or {}).get("launch_id"),
+            "commands": list((pending or {}).get("commands") or []),
+            "files": list(kept.get("files") or []),
+            "exit_code": result.get("exit_code"),
+        })
+        if kept.get("left_out"):
+            record["left_out"] = list(kept["left_out"])
+        if survivors:
+            # What the stage found, so the final check can tell a new survivor from one already on the list.
+            record["found"] = [
+                {k: s.get(k) for k in ("file", "line", "mutator", "replacement")} for s in survivors
+            ]
+            retro.add_survivors(
+                run_root, run, lambda start: mutation.survivor_items(run, survivors, start), mutation.ID_PREFIX
+            )
+        else:
+            retro.ensure(run_root, run)
+    run["mutation"] = record
+    flow.apply_event(run, "mutation_done")
+    if run["state"] == "triaging":
+        _skip_empty_triage(run)
+
+
+def snapshot_fix_tree(run_root: Path, run: dict[str, Any]) -> None:
+    """At the start of the fix stage, once: keep a copy of the work tree (each file's sha256) in a file under
+    <git common dir>/atelier/<run>/ (not in run.json, which is rewritten on every change) and its path in
+    run["fix_tree"]; the final check's one mutation run is compared with it. None when the work root is not a git work
+    tree or the copy cannot be written. Taken before the first fix launch is made, and never again (the key stays)."""
+    if run.get("state") == "fixing" and "fix_tree" not in run:
+        tree = mutation.tree_snapshot(run_root)
+        path: Path | None = None
+        if tree is not None:
+            try:
+                path = locks.outside_dir(run_root, run["run_id"]) / "fix_tree.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(tree, sort_keys=True), encoding="utf-8", newline="\n")
+            except (OSError, KeyError):
+                path = None
+        run["fix_tree"] = str(path) if path else None
+
+
+def _read_fix_tree(run: dict[str, Any]) -> dict[str, str] | None:
+    """The copy snapshot_fix_tree kept, read from its file; None when there is none or it cannot be read."""
+    where = run.get("fix_tree")
+    if not isinstance(where, str) or not where:
+        return None
+    try:
+        data = json.loads(Path(where).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _final_mutation(run_root: Path, run: dict[str, Any], results_dir: str) -> list[str]:
+    """The mutation commands the final check runs once, on the files the fix stage changed since the copy taken at its
+    start (without tests, the run's records and the locked files); [] when there is nothing to run: mutation is off or
+    has no command, no file changed, or the final check is not the first (run["final_mutation"] is already there).
+    The commands, their reports and the files go to run["final_mutation"], which finish_final_check reads."""
+    commands = [str(c) for c in run.get("mutation_commands") or [] if str(c).strip()]
+    if run.get("final_mutation") or not flow.mutation_due(run) or not commands:
+        return []
+    files, _ = mutation.changed_since(run_root, _read_fix_tree(run), exclude=mutation_excluded(run_root, run))
+    if not files:
+        return []
+    filled: list[str] = []
+    reports: list[str] = []
+    left_out: list[str] = []
+    for index, command in enumerate(commands, start=1):
+        report = f"{results_dir}/mutation.json" if len(commands) == 1 else f"{results_dir}/mutation-{index}.json"
+        text, left = mutation.fill_command(command, files, report)
+        left_out += [path for path in left if path not in left_out]
+        filled.append(text)
+        reports.append(report)
+    given = [f for f in files if f not in left_out]
+    if not given:
+        return []
+    (run_root / results_dir).mkdir(parents=True, exist_ok=True)
+    for report in reports:
+        (run_root / report).unlink(missing_ok=True)
+    run["final_mutation"] = {"commands": filled, "reports": reports, "files": given, "left_out": left_out}
+    return filled
+
+
+def _without_final_mutation(
+    result: dict[str, Any], mutation_commands: set[str], others: list[str]
+) -> dict[str, Any]:
+    """The final check's result without the mutation commands: their rows are dropped and their exit codes count for
+    nothing. A result judged on locked cases (judge_final) already has the right exit code. For the rest it is the first
+    failing other command's, else the check's own exit code when another command has no row of its own, else 0."""
+    rows = [c for c in result.get("commands") or [] if isinstance(c, dict) and str(c.get("command")) not in mutation_commands]
+    if "cases" in result:
+        return {**result, "commands": rows}
+    failing = [c for c in rows if c.get("exit_code")]
+    reported = {str(c.get("command")) for c in rows}
+    unreported = [c for c in others if c not in reported]
+    if failing:
+        code = failing[0]["exit_code"]
+    elif unreported and result.get("exit_code"):
+        code = result["exit_code"]
+    else:
+        code = 0
+    return {**result, "commands": rows, "exit_code": code}
+
+
+def _settle_final_mutation(run: dict[str, Any]) -> None:
+    """Read the reports of the final check's mutation run (once) and leave each new survivor over. A survivor already
+    found by the mutation stage is not new. An unreadable result makes no leftover; the record says so."""
+    kept = run.get("final_mutation")
+    if not isinstance(kept, dict) or kept.get("result"):
+        return
+    root = Path(str(run.get("root") or "."))
+    record, survivors = mutation.outcome([mutation.read_report(root / str(r)) for r in kept.get("reports") or []])
+    fresh = mutation.new_survivors(run, survivors)
+    for survivor in fresh:
+        state.add_leftover(
+            run,
+            "mutation_survivor",
+            mutation.final_what(survivor),
+            output=mutation.final_what(survivor),
+            file=survivor.get("file"),
+            line=survivor.get("line"),
+            mutator=survivor.get("mutator"),
+            replacement=survivor.get("replacement"),
+            status=survivor.get("status"),
+        )
+    kept["survivors"] = len(survivors)
+    kept["new"] = len(fresh)
+    if survivors:
+        kept["result"] = "survived" if fresh else "passed"
+    else:
+        kept["result"] = "passed" if record["result"] == "passed" else "unreadable"
+    if kept["result"] == "unreadable":
+        kept["reason"] = str(record.get("reason") or "")
+
+
 def finish_final_check(run: dict[str, Any], result: dict[str, Any] | None, commands: list[str] | None = None) -> None:
     """The final check is over (result None: there was nothing to run). Nothing is built again after it.
+
+    When the check also ran the mutation command on the files the fix stage changed (run["final_mutation"]), that
+    command's exit code is not the check's: it is taken out of the result and the commands first, and the survivors of
+    its report that the mutation stage had not found are left over after the check's own failures. A final check with
+    only that command had nothing else to run.
+    """
+    kept = run.get("final_mutation")
+    if not isinstance(kept, dict) or not kept.get("commands") or kept.get("result"):
+        _finish_final_check(run, result, commands)
+        return
+    drop = {str(c) for c in kept["commands"]}
+    given = list(commands if commands is not None else check_commands(run, "final"))
+    others = [c for c in given if c not in drop]
+    cleaned = None if result is None else _without_final_mutation(result, drop, others)
+    if cleaned is not None and not others and not cleaned.get("cases"):
+        cleaned = None
+    _finish_final_check(run, cleaned, others, before_done=lambda: _settle_final_mutation(run))
+
+
+def _finish_final_check(
+    run: dict[str, Any], result: dict[str, Any] | None, commands: list[str] | None = None, *, before_done: Any = None
+) -> None:
+    """finish_final_check for a result that holds no mutation command. before_done runs after the leftovers of the
+    check's own failures are on the run and before the run goes to the report.
 
     Every failed command becomes a leftover on the run (its kind, the command, the end of the output and the fix list
     items it comes from); a failed check that does not tell which command failed is one leftover for all of them.
@@ -194,6 +461,8 @@ def finish_final_check(run: dict[str, Any], result: dict[str, Any] | None, comma
     if result is None:
         run["final_check"] = {"result": "skipped", "commands": []}
         _settle_fixed_carry_overs(run, set(), passed_all=True)
+        if before_done:
+            before_done()
         flow.apply_event(run, "final_check_done")
         return
     exit_code = result.get("exit_code")
@@ -247,6 +516,8 @@ def finish_final_check(run: dict[str, Any], result: dict[str, Any] | None, comma
             items=[str(i) for i in c.get("items") or []],
             case=cid,
         )
+    if before_done:
+        before_done()
     flow.apply_event(run, "final_check_done")
 
 
@@ -303,7 +574,10 @@ def judge_final(run_root: Path, run: dict[str, Any], pending: dict[str, Any], re
     """
     final = pending.get("final") or {}
     groups = [g for g in final.get("groups") or [] if isinstance(g, dict)]
-    acceptance_commands = {str(g.get("command")) for g in groups}
+    # The final check's one mutation run is not part of the judgement: its exit code counts for nothing.
+    acceptance_commands = {str(g.get("command")) for g in groups} | {
+        str(c) for c in (run.get("final_mutation") or {}).get("commands") or []
+    }
     given = [c for c in result.get("commands") or [] if isinstance(c, dict)]
     rest = [c for c in given if str(c.get("command")) not in acceptance_commands]
     failing = [c for c in rest if c.get("exit_code")]
@@ -350,21 +624,24 @@ def _make_final_check(run_root: Path, run: dict[str, Any]) -> dict[str, Any] | N
     check_id = f"final-{run['counters']['launch_seq'] + 1:04d}"
     results_dir = f"{state.run_dir(Path('.')).as_posix()}/results/{check_id}"
     final = final_case_plan(run, results_dir) if locked_wave(run) else None
+    # The mutation command runs once, last, on the files the fix stage changed; its exit code is not the check's.
+    mutating = _final_mutation(run_root, run, results_dir)
     if final is None:
-        if not commands:
+        if not commands and not mutating:
             finish_final_check(run, None)
             return None
-        return _check_action(run_root, run, "final", commands)
+        return _check_action(run_root, run, "final", [*commands, *mutating])
     runs = [g["command"] for g in final["groups"]]
     commands = [*runs, *[c for c in commands if c not in runs]]
     if not commands:
         # The cases cannot be run (no acceptance command or file): each is left over as missing.
+        run.pop("final_mutation", None)
         finish_final_check(run, judge_final(run_root, run, {"final": final}, {"exit_code": 0, "commands": []}), [])
         return None
     (run_root / results_dir).mkdir(parents=True, exist_ok=True)
     for group in final["groups"]:
         (run_root / group["junit"]).unlink(missing_ok=True)
-    return _check_action(run_root, run, "final", commands, final=final)
+    return _check_action(run_root, run, "final", [*commands, *mutating], final=final)
 
 
 def _items_for_command(run: dict[str, Any], fix_items: list[dict[str, Any]], command: str) -> list[str]:
@@ -635,7 +912,8 @@ def _after_unlock_item(run: dict[str, Any], item: dict[str, Any]) -> dict[str, A
 def final_check_text(run: dict[str, Any]) -> str:
     """How the final check went, for the report."""
     final = run.get("final_check") or {}
-    left = len(run.get("leftovers") or [])
+    # The survivors the final check's mutation run found are not what the fix stage failed to fix.
+    left = len([lo for lo in run.get("leftovers") or [] if lo.get("kind") != "mutation_survivor"])
     if final.get("result") == "passed":
         # Left over by the fix stage (a fix worker's open item, an unlock not confirmed); the labels tell which.
         return "通った" + (f"（修正の段で直らなかった {left} 件を残りにした）" if left else "")
@@ -656,6 +934,7 @@ def leftover_lines(run: dict[str, Any]) -> list[str]:
         "e2e_failure": "E2E の失敗",
         "fix_open": "修正の作業者が直せなかった",
         "unlock_failed": "鍵を外す修正を確かめられなかった",
+        "mutation_survivor": "Mutation の生き残り",
     }
     lines = ["", "## 残り（最後の検査の後、直していないもの）", ""]
     for lo in leftovers:
@@ -992,6 +1271,9 @@ def skipped_check_text(run: dict[str, Any]) -> str:
             skipped.append(f"ステップ定義の機械の検査（{'、'.join(languages)}）")
     if run.get("e2e_skipped"):
         skipped.append("E2E（コマンドが無い）")
+    label = mutation.skipped_check_label(run)
+    if label:
+        skipped.append(label)
     if (run.get("final_check") or {}).get("result") == "skipped":
         skipped.append("最後の検査（流すコマンドが無い）")
     return "、".join(skipped) or "なし"
@@ -1028,13 +1310,17 @@ def _write_report(run_root: Path, run: dict[str, Any]) -> Path:
     elif omm.get("source"):
         header.append(f"- OMM: {omm['source']}")
     header.append(f"- E2E: {e2e_text(run)}")
+    # Nothing for a run that did not come to the mutation stage (no run["mutation"]).
+    header += mutation.report_line(run)
     header.append(f"- 最後の検査: {final_check_text(run)}")
+    header += mutation.final_lines(run)
     header.append(f"- 途中の戻り: {max(len(returns), int(run['counters'].get('plan_returns') or 0))} 回")
     header.append(f"- 飛ばした機械の検査: {skipped_check_text(run)}")
     header += backlog.report_lines(run)
     if run.get("acceptance_first") is not None:
         header.append(f"- 部品「受け入れを先に置く」: {pages.acceptance_toggle_text(run.get('acceptance_first'), run.get('acceptance_reason'))}")
     header += acceptance.report_lines(run)
+    header += hidden_report_lines(run_root, run)
     header += _unfinished_lines(run)
     header += leftover_lines(run)
     header += acceptance.unlock_record_lines(run)
@@ -1274,6 +1560,8 @@ def _compose_prompt_parts(
         elif mode == "revise":
             candidates = backlog.kept_candidates(run_root, run)
         no_backlog = None if (run.get("backlog") or {}).get("git", True) else "the work root is not a git repository, so there is no backlog"
+        # A plan or a revision is told where to write the hidden case types (outside the work tree), or that they are off.
+        hidden_types = {"hidden_types": hidden_types_file(run_root, run)} if mode in ("plan", "revise") else {}
         plan.planner_prompt(
             run_root,
             mode,
@@ -1293,6 +1581,7 @@ def _compose_prompt_parts(
             acceptance_files=acceptance.review_files(run) if mode == "acceptance_review" else None,
             backlog=candidates,
             backlog_note=no_backlog,
+            **hidden_types,
         )
         prompt_text = staged_prompt.read_text(encoding="utf-8")
         planner_md = (_PROMPTS_DIR / "planner.md").read_text(encoding="utf-8")
@@ -1653,7 +1942,8 @@ def _make_wave_check(run_root: Path, run: dict[str, Any]) -> dict[str, Any]:
     (0) the copy of the lock list outside the work tree against its recorded sha256 (a difference stops the check and
     asks the user; no PBI is carried over), (1) the locked files, keys and signatures against the lock (put back, and
     laid on the PBI that has the path in its targets, or left unresolved), then (2) and (3) in one check: the locked
-    cases with the acceptance command and JUnit XML, then the PBIs' checks and the plan's checks.
+    cases with the acceptance command and JUnit XML, then the PBIs' checks and the plan's checks. Step (4), the hidden
+    cases of the PBIs that passed them, is a second check made when this one is done (make_hidden_check).
     """
     if not locked_wave(run):
         return _make_check(run_root, run, "check")
@@ -1775,6 +2065,306 @@ def judge_wave(run_root: Path, run: dict[str, Any], pending: dict[str, Any], res
         "case_failed_pbis": sorted(by_pbi),
         "rules": rules if exit_code else [],
     }
+
+
+# --- Hidden cases: step (4) of a locked run's wave check -----------------------------------------------------------
+
+HIDDEN_RULE = "hidden_cases"
+HIDDEN_FAULT_RULE = "hidden_lock"
+# What a carry-over and its fix PBI's ticket say about a hidden failure: never the values or the types.
+HIDDEN_NOTE = "控えのケースで落ちた（値と型は見せない）"
+HIDDEN_HEADER = "wave の検査（控え）で落ちた PBI:"
+HIDDEN_AGAIN = (
+    "控えのケースでもう一度落ちた（値と型は見せない）。控えによる差し戻しは 1 PBI に 1 回までなので、"
+    "1 難度上の作り直しをせずに保留にした"
+)
+HIDDEN_STOP = "控えの仕組みの故障なので wave の検査を止めた（作業者への差し戻しにはしない）: "
+
+
+def hidden_on(run: dict[str, Any]) -> bool:
+    """True when the run writes and runs hidden cases: acceptance goes first and hidden_cases is on. A run saved
+    without the field has them off."""
+    return bool(run.get("acceptance_first")) and bool(run.get("hidden_cases"))
+
+
+def hidden_types_file(run_root: Path, run: dict[str, Any]) -> Path | None:
+    """Where the planner writes the hidden case types (outside the work tree, hidden.types_path), or None when the run
+    has them off. The folder is made so that the planner can write the file."""
+    if not hidden_on(run):
+        return None
+    path = hidden.types_path(Path(run_root), run["run_id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def hidden_type_errors(run_root: Path, run: dict[str, Any], scenarios: Any) -> list[str]:
+    """The planner's hidden case types against its plan's scenarios ([] when the run has them off or they are right).
+    The errors name the requirement, the type and the column, never the type's content."""
+    if not hidden_on(run):
+        return []
+    return hidden.check_types_file(hidden.types_path(Path(run_root), run["run_id"]), scenarios)
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def hidden_targets(run: dict[str, Any], pending: dict[str, Any], passed: list[str]) -> list[dict[str, Any]]:
+    """The requirements whose hidden cases a wave check runs after steps (0) to (3), each {"requirement", "file",
+    "pbis"}: a requirement with a case assigned to a PBI of the wave that passed those steps (or carried to its fix
+    PBI), in mode normal, locked and run by the wave check, not left unresolved, with spare_count 1 or more, and whose
+    shown cases all passed in this check. pbis are the passed PBIs its cases are laid on."""
+    if not hidden_on(run):
+        return []
+    wave = pending.get("wave") or {}
+    wave_ids = [str(p) for p in wave.get("pbis") or []]
+    check_id = str(pending.get("launch_id") or "")
+    entry = next((e for e in reversed(run.get("wave_cases") or []) if e.get("check") == check_id), None)
+    passed_cases = {str(c) for c in (entry or {}).get("passed") or []}
+    file_of: dict[str, str] = {}
+    for group in wave.get("groups") or []:
+        for rid in group.get("requirements") or []:
+            file_of.setdefault(str(rid), str(group.get("file") or ""))
+    red = run.get("red") or {}
+    out: list[dict[str, Any]] = []
+    for sc in acceptance.scenarios(run):
+        rid = sc["id"]
+        spare = sc.get("spare_count")
+        if sc.get("mode") != "normal" or sc.get("no_lock") or not file_of.get(rid):
+            continue
+        if (red.get(rid) or {}).get("status") == "unresolved" or not _is_count(spare) or spare < 1:
+            continue
+        cases = [c for c in sc.get("cases") or [] if isinstance(c, dict) and c.get("id")]
+        if not cases or any(str(c["id"]) not in passed_cases for c in cases):
+            continue
+        holders = {acceptance.case_holder(run, c.get("pbi"), wave_ids) for c in cases}
+        pbis = [pid for pid in wave_ids if pid in holders and pid in passed]
+        if pbis:
+            out.append({"requirement": rid, "file": file_of[rid], "pbis": pbis})
+    return out
+
+
+def _shown_cases(run: dict[str, Any], rid: str) -> list[dict[str, Any]]:
+    sc = next((s for s in acceptance.scenarios(run) if s["id"] == rid), {})
+    return [
+        {"id": str(c["id"]), "values": dict(c.get("values") or {})}
+        for c in sc.get("cases") or []
+        if isinstance(c, dict) and c.get("id")
+    ]
+
+
+def _hidden_folder(path: str) -> str:
+    return str(path).replace("\\", "/").rpartition("/")[0] or "."
+
+
+def make_hidden_check(run_root: Path, run: dict[str, Any], targets: list[dict[str, Any]], wave_check: str) -> dict[str, Any]:
+    """Step (4) of a locked run's wave check: the check that runs the hidden cases of the targets (hidden_targets).
+
+    The values are drawn from the planner's types with a new seed and kept with the seed outside the work tree only
+    (hidden.write_values). Each locked acceptance test file is copied to its hidden file in the same folder with the
+    hidden rows in place of the shown rows, and run with the acceptance command; the check's result and JUnit XML go
+    under hidden.base_dir, outside the work tree. The action carries no value: the hidden case ids are read back from
+    the values file. A requirement whose hidden cases cannot be made is left out with the reason (in notes); the check
+    may then have no command.
+    """
+    run_root = Path(run_root)
+    check_id = state.next_launch_id(run, "hidden")
+    base = hidden.base_dir(run_root, run["run_id"]).resolve()
+    out_dir = base / check_id
+    command = next(iter(run.get("acceptance_commands") or []), "")
+    types_obj, type_errors = hidden.read_types(hidden.types_path(run_root, run["run_id"]))
+    kinds_of = types_obj.get("requirements") if isinstance(types_obj, dict) else None
+    kinds_of = kinds_of if isinstance(kinds_of, dict) else {}
+    seed = hidden.new_seed()
+    notes: list[str] = []
+    rows: dict[str, list[dict[str, Any]]] = {}
+    files: dict[str, list[str]] = {}
+    for target in targets:
+        rid = str(target["requirement"])
+        if not command:
+            notes.append(f"要件 {rid}: run に acceptance のコマンドが無いため作れなかった")
+            continue
+        if type_errors:
+            notes.append(f"要件 {rid}: {type_errors[0].rstrip('。')}（作れなかった）")
+            continue
+        kinds = kinds_of.get(rid)
+        if not isinstance(kinds, list) or not kinds:
+            notes.append(f"要件 {rid}: 控えの型が無いため作れなかった")
+            continue
+        cases, problems = hidden.generate(kinds, _shown_cases(run, rid), f"{seed}:{rid}")
+        notes += [f"要件 {rid}: {p}" for p in problems]
+        if cases:
+            rows[rid] = cases
+            files.setdefault(str(target["file"]), []).append(rid)
+    groups: list[dict[str, Any]] = []
+    for file, rids in files.items():
+        shown = [case for rid in rids for case in _shown_cases(run, rid)]
+        before = hidden.untracked(run_root, _hidden_folder(file))
+        rel, problems = hidden.write_case_file(run_root, file, shown, [case for rid in rids for case in rows[rid]])
+        label = "要件 " + ", ".join(rids)
+        if rel is None:
+            notes += [f"{label}: {p}" for p in problems]
+            for rid in rids:
+                rows.pop(rid, None)
+            continue
+        junit = (out_dir / f"{len(groups) + 1}.xml").as_posix()
+        unsafe = "".join(dict.fromkeys(acceptance.unsafe_path(rel) + acceptance.unsafe_path(junit)))
+        if unsafe:
+            hidden.remove_case_file(run_root, rel, before)
+            notes.append(f"{label}: 控えのファイルか JUnit XML の置き先のパスに、シェルが読み替える文字 {unsafe} があるため流さなかった")
+            for rid in rids:
+                rows.pop(rid, None)
+            continue
+        groups.append({
+            "file": rel,
+            "locked": file,
+            "junit": junit,
+            "command": acceptance.fill_command(command, rel, junit),
+            "requirements": list(rids),
+            "before": before,
+        })
+    out_dir.mkdir(parents=True, exist_ok=True)
+    values = hidden.write_values(base, check_id, seed, rows) if rows else None
+    return {
+        "action": "check",
+        "commands": [g["command"] for g in groups],
+        "result": str(out_dir / "result.json"),
+        "launch_id": check_id,
+        "stage": "hidden",
+        "hidden": {
+            "wave_check": wave_check,
+            "values": str(values) if values else None,
+            "groups": groups,
+            "notes": notes,
+            "targets": [dict(t) for t in targets],
+        },
+    }
+
+
+def _hidden_ids(values_file: Any) -> dict[str, list[str]]:
+    """Requirement id -> the ids of its hidden cases, from the values file outside the work tree."""
+    if not isinstance(values_file, str) or not values_file:
+        return {}
+    try:
+        data = json.loads(Path(values_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    kept = data.get("rows") if isinstance(data, dict) else None
+    if not isinstance(kept, dict):
+        return {}
+    return {
+        str(rid): [str(c["id"]) for c in cases if isinstance(c, dict) and c.get("id")]
+        for rid, cases in kept.items()
+        if isinstance(cases, list)
+    }
+
+
+def judge_hidden(run_root: Path, run: dict[str, Any], pending: dict[str, Any]) -> dict[str, Any]:
+    """A hidden check's verdict from its JUnit XML (not the exit codes), after its hidden files are removed.
+
+    A hidden case that ran and did not pass (a failure or an error) failed; one that did not run (skipped, missing, no
+    XML) is noted and fails nothing. Every hidden file is removed with the files that came from its name; the locked
+    files are then compared with the lock commit. A file left over that could not be removed, or a locked file that
+    differs (put back), is a fault of the mechanism ("fault"), not a worker's failure.
+
+    Returns {"fault", "pbis" (PBI -> shown, hidden, hidden_failed, for the PBIs whose hidden cases ran),
+    "failed_pbis", "notes"}. Nothing in it holds a value or a type.
+    """
+    run_root = Path(run_root)
+    info = pending.get("hidden") or {}
+    groups = [g for g in info.get("groups") or [] if isinstance(g, dict)]
+    ids_of = _hidden_ids(info.get("values"))
+    notes = [str(n) for n in info.get("notes") or []]
+    ran: dict[str, int] = {}
+    failed: dict[str, int] = {}
+    for group in groups:
+        reqs = [str(r) for r in group.get("requirements") or []]
+        label = "要件 " + ", ".join(reqs)
+        req_of = {cid: rid for rid in reqs for cid in ids_of.get(rid, [])}
+        testcases, error = acceptance.read_junit(Path(str(group.get("junit") or "")))
+        if error:
+            notes.append(f"{label}: 控えの {error}")
+            continue
+        seen: dict[str, str] = {}
+        for case in testcases:
+            cid = acceptance.match_case_id(case.get("name", ""), list(req_of))
+            if cid is None:
+                continue
+            kind = acceptance.failure_kind(case)
+            if kind != "skipped" and seen.get(cid) in (None, "passed"):
+                seen[cid] = kind
+        missing = [cid for cid in req_of if cid not in seen]
+        if missing:
+            notes.append(f"{label}: 控えのケース {len(missing)} 件が流れなかった")
+        for cid, kind in seen.items():
+            rid = req_of[cid]
+            ran[rid] = ran.get(rid, 0) + 1
+            if kind != "passed":
+                failed[rid] = failed.get(rid, 0) + 1
+    leftovers: list[str] = []
+    for group in groups:
+        leftovers += hidden.remove_case_file(run_root, str(group["file"]), group.get("before") or [])
+    changed = locks.violated(locks.wave_changes(run_root, run)) if run.get("lock") else []
+    restored = locks.restore(run_root, run, changed) if changed else []
+    fault: list[str] = []
+    if leftovers:
+        fault.append("控えを流した後に、消せない余計なファイルが鍵のフォルダに残った: " + ", ".join(sorted(set(leftovers))))
+    if changed:
+        fault.append("控えを流した後に、鍵のファイルが鍵のコミットと違った（鍵のコミットの中身に戻した）: " + ", ".join(restored or changed))
+    pbis: dict[str, dict[str, int]] = {}
+    for target in info.get("targets") or []:
+        rid = str(target.get("requirement"))
+        if not ran.get(rid):
+            continue
+        for pid in target.get("pbis") or []:
+            entry = pbis.setdefault(str(pid), {"shown": 0, "hidden": 0, "hidden_failed": 0})
+            entry["shown"] += len(_shown_cases(run, rid))
+            entry["hidden"] += ran[rid]
+            entry["hidden_failed"] += failed.get(rid, 0)
+    return {
+        "fault": fault,
+        "pbis": pbis,
+        "failed_pbis": [pid for pid, entry in pbis.items() if entry["hidden_failed"]],
+        "notes": notes,
+    }
+
+
+def record_hidden(run_root: Path, run: dict[str, Any], pending: dict[str, Any], verdict: dict[str, Any], sent_back: set[str]) -> None:
+    """Keep a hidden check outside the work tree: one line per PBI in hidden.base_dir's record.jsonl (hardcoded is
+    null within the run). The run keeps the counts and the notes only, for the report."""
+    base = hidden.base_dir(Path(run_root), run["run_id"])
+    wave = len(run.get("wave_cases") or [])
+    for pid, entry in verdict["pbis"].items():
+        hidden.append_record(base, {
+            "run": run["run_id"],
+            "wave": wave,
+            "pbi": pid,
+            **entry,
+            "sent_back": pid in sent_back,
+            "hardcoded": None,
+        })
+    run.setdefault("hidden_runs", []).append({
+        "check": pending.get("launch_id"),
+        "wave_check": (pending.get("hidden") or {}).get("wave_check"),
+        "pbis": {pid: {**entry, "sent_back": pid in sent_back} for pid, entry in verdict["pbis"].items()},
+        "notes": list(verdict.get("notes") or []),
+    })
+
+
+def hidden_report_lines(run_root: Path, run: dict[str, Any]) -> list[str]:
+    """The report's lines on the hidden cases: the run's totals from the record outside the work tree, and the hidden
+    cases that could not be made or run. No value and no type."""
+    if not hidden_on(run):
+        return []
+    try:
+        base = hidden.base_dir(Path(run_root), run["run_id"])
+    except state.StateError:
+        return ["- 控え: 記録の場所が分からない"]
+    lines = hidden.report_lines(hidden.read_records(base, run["run_id"]))
+    notes = [str(n) for entry in run.get("hidden_runs") or [] for n in entry.get("notes") or []]
+    if notes:
+        lines.append(f"- 控えを作れなかった・流れなかった: {len(notes)} 件（" + "; ".join(notes) + "）")
+    return lines
 
 
 REVIEW_SKILL_INSTRUCTIONS = (
@@ -1899,12 +2489,23 @@ def _build_presentation(run: dict[str, Any], page_kind: str) -> tuple[dict[str, 
             "final_review": run.get("final_review"),
             "acceptance_first": run.get("acceptance_first"),
             "acceptance_reason": run.get("acceptance_reason"),
+            # A run saved without the field has hidden cases off; one with no survey decision yet shows 未確認.
+            "hidden_cases": hidden_on(run) if "hidden_cases" in run or run.get("acceptance_first") is not None else None,
+            "hidden_reason": run.get("hidden_reason"),
+            # Mutation the same way: a run saved without the field has it off.
+            "mutation_enabled": (
+                flow.mutation_due(run) if "mutation_enabled" in run or run.get("acceptance_first") is not None else None
+            ),
+            "mutation_reason": run.get("mutation_reason"),
+            "mutation_commands": list(run.get("mutation_commands") or []),
             "scenarios": list(run.get("scenarios") or []) if run.get("acceptance_first") else [],
             "interfaces": list(run.get("interfaces") or []),
             "conclusion": f"PBI {len(pbis)} 件の計画を作成しました。" + _backlog_note(run),
             "before": "仕様の承認",
             "after": ("受け入れテストを作る → Red の確認 → " if run.get("acceptance_first") else "")
-            + "wave ごとの実装 → 機械の検査 → 最後の見直し → E2E → 振り返りの一覧の仕分け → 直す一覧の承認 → 報告",
+            + "wave ごとの実装 → 機械の検査 → 最後の見直し → E2E → "
+            + ("Mutation → " if flow.mutation_due(run) else "")
+            + "振り返りの一覧の仕分け → 直す一覧の承認 → 報告",
             "decisions": decisions,
         })
     else:
@@ -1966,6 +2567,9 @@ def _kind_label(item: dict[str, Any]) -> str:
     kind = str(item.get("kind") or "")
     if kind == "carry_over":
         return "持ち越し"
+    if item.get("survivor") is True and item.get("gap") == "equivalent":
+        # A mutation survivor the triage found equivalent keeps its provisional kind and is only skipped.
+        return "等価（Mutation の生き残り）"
     return retro.KIND_LABELS.get(kind, kind or "見直しの指摘")
 
 
@@ -2360,6 +2964,9 @@ def ensure_pending_action(run_root: Path, run: dict[str, Any]) -> dict[str, Any]
 
     s = run["state"]
     sub = run.get("subphase")
+    if s == "fixing":
+        # Before the first fix launch is made: the copy of the work tree the final check's mutation run is compared with.
+        snapshot_fix_tree(run_root, run)
 
     if s == "surveying":
         if run.get("omm") is None:
@@ -2434,6 +3041,12 @@ def ensure_pending_action(run_root: Path, run: dict[str, Any]) -> dict[str, Any]
             pbi["status"] = "building"
         # never BuildBeforeLock: a build or e2e PBI is not launched before the acceptance tests are locked.
         flow.check_invariants(run)
+    elif s == "checking" and run.get("hidden_check"):
+        # Step (4) of the wave check: its hidden cases. After a fault of the mechanism, a retry makes them anew.
+        kept = run["hidden_check"]
+        if not kept.get("action"):
+            kept["action"] = make_hidden_check(run_root, run, list(kept.get("targets") or []), str(kept.get("wave_check") or ""))
+        action = kept["action"]
     elif s == "checking":
         action = _make_wave_check(run_root, run)
     elif s == "checking_red":
@@ -2475,6 +3088,12 @@ def ensure_pending_action(run_root: Path, run: dict[str, Any]) -> dict[str, Any]
             finish_e2e(run_root, run, None)
             return ensure_pending_action(run_root, run)
         action = _make_check(run_root, run, "e2e")
+    elif s == "running_mutation":
+        mutation_check = make_mutation_check(run_root, run)
+        if mutation_check is None:
+            # Nothing to run it on: skipped (the report says why), and the run went on to the triage.
+            return ensure_pending_action(run_root, run)
+        action = mutation_check
     elif s == "asking_guard":
         action = _guard_ask(run_root, run)
     elif s == "asking_plan_broken":

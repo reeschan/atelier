@@ -34,6 +34,7 @@ STATES: tuple[str, ...] = (
     "asking_plan_return",
     "reviewing",
     "running_e2e",
+    "running_mutation",
     "triaging",
     "awaiting_fix_approval",
     "fixing",
@@ -128,6 +129,24 @@ def check_invariants(run: dict[str, Any]) -> None:
         raise InvariantError("never SecondFixStage: entered the fix stage a second time")
     if s == "fixing" and final_check_started(run):
         raise InvariantError("never FixAfterFinalCheck: went back to the fix stage after the final check")
+    if s == "running_mutation" and mutation_entries(run) > 1:
+        raise InvariantError("never SecondMutation: entered the mutation stage a second time")
+
+
+def mutation_entries(run: dict[str, Any]) -> int:
+    """How many times the run entered the mutation stage (a resume after a cross-cutting question goes back into the
+    same stage and is not counted)."""
+    return sum(
+        1 for h in run.get("history") or []
+        if h.get("to") == "running_mutation" and h.get("from") not in CROSS_CUTTING_STATES
+        and h.get("from") != "running_mutation"
+    )
+
+
+def mutation_due(run: dict[str, Any]) -> bool:
+    """True when the mutation stage runs after E2E: the survey turned mutation on and found a mutation command. A run
+    saved without the fields has mutation off."""
+    return bool(run.get("mutation_enabled")) and bool(run.get("mutation_commands"))
 
 
 def fix_stage_entries(run: dict[str, Any]) -> int:
@@ -203,10 +222,12 @@ def _inc_review(run: dict[str, Any]) -> None:
     run["counters"]["review_count"] += 1
 
 
-# Where the run goes once E2E is over, whether it passed, failed or was skipped: the retrospective's triage. A failed
-# E2E never goes back to the fix stage; its failure is an item of the retrospective list. This is the one place to
-# change to put another stage (the mutation check) between E2E and the triage.
+# Where the run goes once E2E is over, whether it passed, failed or was skipped, when the mutation stage does not run:
+# the retrospective's triage. A failed E2E never goes back to the fix stage; its failure is an item of the
+# retrospective list. With mutation on and a mutation command, the mutation stage (running_mutation) comes first, once,
+# and then goes to the same place (AFTER_MUTATION); its survivors are items of the list too.
 AFTER_E2E = "triaging"
+AFTER_MUTATION = "triaging"
 
 
 TRANSITIONS: tuple[Transition, ...] = (
@@ -333,8 +354,13 @@ TRANSITIONS: tuple[Transition, ...] = (
         guard=lambda r: r["counters"]["review_count"] == 0,
         effect=_inc_review,
     ),
-    # E2E runs once; passed, failed or skipped (no E2E commands), the run goes on the same way.
-    Transition("running_e2e", "e2e_done", AFTER_E2E),
+    # E2E runs once; passed, failed or skipped (no E2E commands), the run goes on the same way: to the mutation stage
+    # when mutation is on and has a command, else to the triage.
+    Transition("running_e2e", "e2e_done", "running_mutation", guard=mutation_due),
+    Transition("running_e2e", "e2e_done", AFTER_E2E, guard=lambda r: not mutation_due(r)),
+    # Mutation runs once on the files the run changed (or is skipped); its survivors join the retrospective list and
+    # the run goes to the triage, never back to the fix stage or E2E.
+    Transition("running_mutation", "mutation_done", AFTER_MUTATION),
     Transition("triaging", "triaged", "awaiting_fix_approval"),
     Transition("awaiting_fix_approval", "fix_list_approved", "fixing", guard=_first_fix_stage, effect=_approve_fix_list),
     # Nothing to fix: no fix stage and no final check, straight to the report.

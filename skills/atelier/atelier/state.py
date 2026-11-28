@@ -887,8 +887,10 @@ def carry_over_fix_items(run: dict[str, Any]) -> list[dict[str, Any]]:
 
 # What the final check leaves over: a failed command of the whole check, a failed E2E command, or an item a fix
 # worker returned in `open` (could not fix); and what the fix stage left over: an unlock whose fixed lines could not be
-# confirmed (its file went back to the lock commit's content). Nothing left over is fixed again in the same run.
-LEFTOVER_KINDS = ("check_failure", "e2e_failure", "fix_open", "unlock_failed")
+# confirmed (its file went back to the lock commit's content); and a survivor the final check's one mutation run found
+# on the files the fix stage changed that the mutation stage had not found. Nothing left over is fixed again in the
+# same run.
+LEFTOVER_KINDS = ("check_failure", "e2e_failure", "fix_open", "unlock_failed", "mutation_survivor")
 
 
 def add_leftover(
