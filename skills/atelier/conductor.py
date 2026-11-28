@@ -1482,6 +1482,10 @@ def _finalize_completion(
                 violations=[{"rule": "G4", "detail": f"secret ({h['kind']}) in record line {h['line']}"} for h in secret_hits],
             )
 
+    blocked = _worker_blocked(pending, result)
+    if blocked is not None:
+        return _raise_guard_question(root, run, pending, violations=[], unusable_reason=blocked)
+
     expected_id = pending.get("launch_id")
     if expected_id:
         run.setdefault("completed_launches", []).append(expected_id)
@@ -1668,6 +1672,25 @@ def _cmd_done(args: argparse.Namespace) -> dict[str, Any]:
 STOP_FLAGS = ("plan_broken", "sensitive_detected", "budget_exceeded")
 
 
+def _worker_blocked(pending: dict[str, Any], result: dict[str, Any]) -> str | None:
+    """Why a worker that returned status blocked built nothing, or None for any other result.
+
+    A blocked worker did not build its PBI (its runner's sandbox refused the work, say), so its PBI is not built: it
+    goes back to pending and the user is asked as for a runner that could not run (retry, the route's next step, or
+    stop). A blocked result with a stop or one of STOP_FLAGS is left to the way that stop or flag has.
+    """
+    if pending.get("action") != "launch" or pending.get("role") != "worker" or result.get("status") != "blocked":
+        return None
+    if isinstance(result.get("stop"), dict) or any(result.get(flag) for flag in STOP_FLAGS):
+        return None
+    parts = [str(result.get("reason") or "").strip()]
+    opened = result.get("open")
+    for item in opened if isinstance(opened, list) else []:
+        parts.append(item.strip() if isinstance(item, str) else json.dumps(item, ensure_ascii=False))
+    reason = "; ".join(p for p in parts if p) or "no reason given"
+    return f"the worker returned blocked: {reason}"
+
+
 def _read_result_or_none(path: Path) -> dict[str, Any] | None:
     try:
         return _read_result(path) if path.exists() else None
@@ -1843,6 +1866,11 @@ def _finish_batch(
     found, destructive, garbled = _batch_violations(root, run, batch, before, ran, results)
     for lid, items in found.items():
         violations[lid] += items
+    for m in ran:
+        # A worker that returned blocked built nothing: its launch is asked about like one whose runner could not run.
+        blocked = _worker_blocked({**m, "action": "launch"}, results[m["launch_id"]] or {})
+        if blocked is not None and not unusable.get(m["launch_id"]):
+            unusable[m["launch_id"]] = blocked
     for m in members:
         _record_guard_check(root, run, m, violations[m["launch_id"]])
 
