@@ -33,7 +33,8 @@ def scenario_plan() -> dict:
             "mode": "normal",
             "gherkin": "Scenario Outline: add\n  Given <a> and <b>\n  Then <sum>\n  Examples:\n    | a | b | sum |\n    | 1 | 2 | 3 |",
             "cases": [{"id": "R1-1", "values": {"a": 1, "b": 2, "sum": 3}, "pbi": "PBI-2", "needs": ["PBI-1"]}],
-            "spare_count": 2,
+            # No hidden case: a spare_count of 1 or more needs the planner's hidden case types file (test_hidden_wave).
+            "spare_count": 0,
         },
         {"id": "R2", "text": "依存を更新する", "mode": "light-no-red", "cases": [{"id": "R2-1", "values": {}, "pbi": "PBI-1"}], "spare_count": 0},
     ]

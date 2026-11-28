@@ -39,7 +39,8 @@ def form_plan() -> dict:
             "mode": "normal",
             "gherkin": GHERKIN,
             "cases": [{"id": "R1-1", "values": {"a": 1, "b": 2, "sum": 3}, "pbi": "PBI-4", "needs": ["PBI-3"]}],
-            "spare_count": 1,
+            # No hidden case: a spare_count of 1 or more needs the planner's hidden case types file (test_hidden_wave).
+            "spare_count": 0,
         },
         {
             "id": "R2",

@@ -27,7 +27,10 @@ DEFAULT_KIND = "build"
 SCENARIO_MODES = ("normal", "light", "light-no-red")
 UNIT_MARK = "unit"
 TRIAGE_FIX = "fix"
-TRIAGE_DECISIONS = (TRIAGE_FIX, "skip", "ask")
+TRIAGE_SKIP = "skip"
+TRIAGE_ASK = "ask"
+TRIAGE_DECISIONS = (TRIAGE_FIX, TRIAGE_SKIP, TRIAGE_ASK)
+TRIAGE_GAPS = ("requirement_gap", "unit_gap", "equivalent")
 # A triage item's unlock: the locked cases whose lock comes off, and what was decided for them. scenario: the test
 # lines change to what the implementation does; implementation: the test lines change and the implementation follows.
 UNLOCK_FIELDS = ("cases", "fix", "requirement")
@@ -869,8 +872,13 @@ def validate_triage(
     locked_cases: Mapping[str, str] | None = None,
     plan_cases: Iterable[str] | None = None,
     unscoped_ids: Iterable[str] | None = None,
+    survivor_ids: Iterable[str] | None = None,
 ) -> list[str]:
     """Validate an atelier.triage/1 object and return Japanese error strings.
+
+    An item may carry `gap` (requirement_gap, unit_gap or equivalent): a requirement_gap is asked and an equivalent is
+    skipped. When survivor_ids (the items that are mutation survivors) is given, each of them has a gap and no other
+    item does; without it, gaps are only checked for their form.
 
     expected_ids are the ids of the retrospective list: the result must have each of them once, and no other id.
     An item may carry `unlock` ({"cases", "fix", "requirement"}): the decision takes the lock off those cases, and
@@ -898,6 +906,7 @@ def validate_triage(
     unlocked_by: dict[str, str] = {}
     known_cases = {str(c) for c in plan_cases or []}
     unscoped = set(unscoped_ids or [])
+    survivors = {str(s) for s in survivor_ids} if survivor_ids is not None else None
     for index, item in enumerate(items):
         label = f"items[{index}]"
         if not isinstance(item, dict):
@@ -918,6 +927,20 @@ def validate_triage(
 
         if not _is_nonempty_str(item.get("reason")):
             errors.append(f"{label} の reason は空でない文字列にしてください。")
+
+        gap = item.get("gap")
+        if "gap" in item:
+            if not isinstance(gap, str) or gap not in TRIAGE_GAPS:
+                errors.append(f"{label} の gap は {', '.join(TRIAGE_GAPS)} のいずれかにしてください。")
+            elif gap == "requirement_gap" and item.get("decision") != TRIAGE_ASK:
+                errors.append(f"{label} は gap が requirement_gap（要件の穴）なので、decision は ask にしてください。")
+            elif gap == "equivalent" and item.get("decision") != TRIAGE_SKIP:
+                errors.append(f"{label} は gap が equivalent（等価）なので、decision は skip にしてください。")
+        if survivors is not None and _is_nonempty_str(fid):
+            if fid in survivors and "gap" not in item:
+                errors.append(f"{label} は Mutation の生き残りなので、gap（{', '.join(TRIAGE_GAPS)}）を書いてください。")
+            elif fid not in survivors and "gap" in item:
+                errors.append(f"{label} は Mutation の生き残りではないので、gap は書かないでください。")
 
         if item.get("decision") == TRIAGE_FIX and _is_nonempty_str(fid) and fid in unscoped and "unlock" not in item:
             errors.append(
@@ -1047,6 +1070,9 @@ def rule_docs_lines(root: Path, rule_docs: Iterable[str] | None) -> list[str]:
     return ["Rule documents (read each in full before you start):"] + [f"- {(root / d).resolve()}" for d in docs]
 
 
+_NO_HIDDEN: Any = object()  # hidden_types not passed: no "Hidden case types:" line
+
+
 def planner_prompt(
     root: str | Path,
     mode: str,
@@ -1068,12 +1094,15 @@ def planner_prompt(
     acceptance_files: list[dict[str, Any]] | None = None,
     backlog: list[dict[str, Any]] | None = None,
     backlog_note: str | None = None,
+    hidden_types: str | Path | None = _NO_HIDDEN,
 ) -> Path:
     """Write a planner prompt for mode ('plan', 'revise', 'triage' or 'acceptance_review') using only approved spec and facts.
 
     In triage the input is the retrospective list (retro_path; findings_path is the older name of the same input).
     In plan and revise, backlog lists the backlog entries the plan may take as PBIs (backlog_note says why there are
-    none, for example when the work root is not a git repository).
+    none, for example when the work root is not a git repository). hidden_types is the file outside the work tree where
+    the planner writes the hidden case types (plan and revise only): a path adds "Hidden case types: <absolute path>",
+    None adds "Hidden case types: off", and leaving it out adds no line.
     """
     if mode not in ("plan", "revise", "triage", "acceptance_review"):
         raise ValueError(f"unsupported planner mode: {mode}")
@@ -1097,6 +1126,9 @@ def planner_prompt(
         lvl_data = levels if levels is not None else _load_levels_json()
         lines.append(f"Levels: {json.dumps(lvl_data, ensure_ascii=False)}")
         lines.append(f"Acceptance first: {'on' if acceptance_first else 'off'}")
+        if hidden_types is not _NO_HIDDEN:
+            shown = "off" if hidden_types is None else str(Path(hidden_types).resolve())
+            lines.append(f"Hidden case types: {shown}")
         if backlog:
             lines.append(f"Backlog candidates: {json.dumps(backlog, ensure_ascii=False)}")
         else:
