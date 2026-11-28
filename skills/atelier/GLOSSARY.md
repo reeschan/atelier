@@ -139,11 +139,11 @@ A way to build a small requirement without scenarios or approval: its cases are 
 _Avoid_: quick mode, no-test mode
 
 **Hidden case (控え)**:
-A case the worker never sees: the planner writes only the relation between its values, and the conductor picks new values at each wave's check.
+A case the worker never sees, for a requirement that has spare cases. The planner writes only its type (the relation between the values of each column, such as an integer range, a fresh string or an expression of the other columns) to a file outside the work tree; the type is never put in the plan, the repository or a worker's ticket. At the end of each wave check (step (4)), the conductor draws new values from the types, every time, runs a copy of the locked test file with the shown values replaced by them, and removes the copy again. A PBI that fails only on its hidden cases is sent back to its worker once; a second failure holds it without a level-up. A leftover file in the folder, or a locked file that differs, is a fault of the lock mechanism and stops the check, not a failure of the worker. The values are kept outside the work tree with a record of each check; the report shows totals only. The template part `hidden_cases` switches it off.
 _Avoid_: hold-out, hold, secret test
 
 **Mutation survivor (生き残り)**:
-A small change to the changed code that no test caught. It goes on the retrospective list as a gap in the scenarios or in the unit tests.
+A small change (mutant) to a file the run changed that no test caught. The Mutation stage runs once after E2E, and once more in the final check on the files the fix stage changed. Each survivor goes on the retrospective list, where the planner sorts it into one of three: a gap in the requirements (the scenarios miss a behaviour, so the user is asked), a gap in the unit tests (fixed in the fix stage), or equivalent (the mutant behaves like the code, so it is skipped). The template part `mutation` switches it off.
 _Avoid_: mutant, weak test
 
 ## Routing
