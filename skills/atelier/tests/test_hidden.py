@@ -359,6 +359,65 @@ class WriteCaseFileTests(unittest.TestCase):
         self.assertTrue(all(e.endswith(",") for e in entries[:-1]))
         self.assertFalse(entries[-1].endswith(","))
 
+    def test_the_comma_goes_before_a_trailing_comment(self):
+        for source, sep in (("test_r1.py", "#"), ("r1.test.js", "//")):
+            with self.subTest(source=source):
+                if source.endswith(".py"):
+                    text = (
+                        '@pytest.mark.parametrize("case_id, a, b, total", [\n'
+                        f'    pytest.param("R1-1", 1, 2, 3, id="R1-1")  {sep} the "#" case, note\n'
+                        "])\n"
+                        "def test_add(case_id, a, b, total):\n"
+                        "    assert a + b == total\n"
+                    )
+                else:
+                    text = f'test.each([\n  ["R1-1", 1, 2, 3]  {sep} the "//" case, note\n])("add %s", (id, a, b, sum) => {{}});\n'
+                (self.root / "acceptance" / source).write_text(text, encoding="utf-8")
+                shown = self.shown[:1]
+                rows, _ = hidden.generate([GOOD_TYPE] * 3, shown, 5)
+                rel, problems = hidden.write_case_file(self.root, f"acceptance/{source}", shown, rows)
+                self.assertEqual(problems, [])
+                made = (self.root / rel).read_text(encoding="utf-8")
+                if source.endswith(".py"):
+                    compile(made, "test_r1_hidden.py", "exec")
+                entries = [ln.strip() for ln in made.splitlines() if rows[0]["id"] in ln or rows[-1]["id"] in ln or rows[1]["id"] in ln]
+                self.assertEqual(len(entries), 3)
+                codes = [e.split(f"  {sep} ")[0] for e in entries]
+                self.assertTrue(all(c.endswith(",") for c in codes[:-1]), entries)
+                self.assertFalse(codes[-1].endswith(","), entries)
+                self.assertTrue(all(e.endswith(f'{sep} the "{sep}" case, note') for e in entries), entries)
+
+    def test_a_requirement_that_cannot_be_written_leaves_its_sibling_written(self):
+        text = (
+            '@pytest.mark.parametrize("case_id, a, b, total", [\n'
+            '    ("R1-1", 1, 2, 3),\n'
+            '    ("R1-2", 2, 2, 4),\n'
+            "])\n"
+            "def test_add(case_id, a, b, total):\n"
+            "    assert a + b == total\n\n\n"
+            '@pytest.mark.parametrize("case_id", ["R2-1"], indirect=True)\n'
+            "def test_times(case_id):\n"
+            "    pass\n"
+        )
+        (self.root / "acceptance" / "test_r1.py").write_text(text, encoding="utf-8")
+        shown2 = [{"id": "R2-1", "values": {"a": 3, "b": 4, "product": 12}}]
+        rows1, _ = hidden.generate([GOOD_TYPE] * 2, self.shown, 1)
+        rows2, _ = hidden.generate([{"a": "int 1..9", "b": "int 1..9", "product": "=a*b"}], shown2, 2)
+        rel, problems, skipped = hidden.write_case_groups(
+            self.root, "acceptance/test_r1.py", [(self.shown, rows1), (shown2, rows2)]
+        )
+        self.assertEqual(("acceptance/test_r1_hidden.py", []), (rel, problems))
+        self.assertEqual([1], list(skipped))
+        self.assertTrue(skipped[1])
+        made = (self.root / rel).read_text(encoding="utf-8")
+        compile(made, "test_r1_hidden.py", "exec")
+        for row in rows1:
+            self.assertIn(f'("{row["id"]}", ', made)
+        self.assertNotIn('("R1-1", ', made)
+        # The requirement that could not be written keeps its shown row as it was, with no hidden row.
+        self.assertIn('["R2-1"]', made)
+        self.assertNotIn(rows2[0]["id"], made)
+
     def test_two_requirements_in_one_feature_file_keep_their_own_outlines(self):
         text = (
             "Feature: math\n"
@@ -482,6 +541,29 @@ class RemoveCaseFileTests(unittest.TestCase):
         with patch.object(Path, "unlink", unlink):
             self.assertEqual(hidden.remove_case_file(self.root, rel, before), [rel])
         self.assertTrue(target.exists())
+
+    def test_an_ignored_cache_of_the_hidden_file_that_stays_is_named(self):
+        old = self.root / "acceptance" / "__pycache__" / "test_r1_hidden.cpython-311.pyc"
+        old.parent.mkdir()
+        old.write_bytes(b"an earlier run's cache")
+        before = hidden.files_before(self.root, "acceptance")
+        shown = [{"id": c["id"], "values": c["values"]} for c in scenario()["cases"]]
+        rows, _ = hidden.generate([GOOD_TYPE], shown, 1)
+        rel, _ = hidden.write_case_file(self.root, "acceptance/test_r1.py", shown, rows)
+        cache = old.parent / "test_r1_hidden.cpython-312.pyc"
+        cache.write_bytes(b"this run's cache")
+        self.assertEqual(hidden.untracked(self.root, "acceptance"), ["acceptance/notes.txt", rel])
+        real_unlink = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if Path(path).resolve() in (cache.resolve(), old.resolve()):
+                raise PermissionError("in use")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            # This run's cache could not be removed and is named; the earlier run's is not this run's to name.
+            self.assertEqual(hidden.remove_case_file(self.root, rel, before), ["acceptance/__pycache__/test_r1_hidden.cpython-312.pyc"])
+        self.assertFalse((self.root / rel).exists())
 
 
 class PlacesTests(unittest.TestCase):

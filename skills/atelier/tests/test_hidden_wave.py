@@ -391,6 +391,13 @@ class HiddenWaveTests(unittest.TestCase):
         self.assertEqual([], self.records())
         self.assertFalse((self.root / HIDDEN_FILE).exists())
 
+        # A retry while the stray file is still there is refused: the next check's baseline would take it in.
+        self.assertEqual(["acceptance/stray.txt"], run["guard_issue"]["leftover_files"])
+        code, out = run_cli("answer", "--root", str(self.root), "--choice", "retry")
+        self.assertEqual(2, code, out)
+        self.assertIn("acceptance/stray.txt", out["error"])
+        self.assertEqual("asking_guard", saved(self.root)["state"])
+
         # Once the stray file is gone, a retry makes the hidden cases anew and the wave goes on.
         (self.root / "acceptance" / "stray.txt").unlink()
         code, check = run_cli("answer", "--root", str(self.root), "--choice", "retry")
@@ -414,6 +421,73 @@ class HiddenWaveTests(unittest.TestCase):
         self.assertEqual(["PBI-5"], pbis_of(nxt))
         self.assertEqual([("PBI-3", 1, 0)], [(r["pbi"], r["hidden"], r["hidden_failed"]) for r in self.records()])
         self.assertEqual(1, len(self.spied()))
+        self.assert_hidden_file_gone()
+
+    def test_a_copy_left_partly_written_by_a_failed_write_is_taken_away(self) -> None:
+        self.build(self.lock_and_launch(), BUILT)
+        real = hidden.write_case_groups
+
+        def partly(root, locked_file, groups):
+            (Path(root) / hidden.hidden_name(locked_file)).write_bytes(b'["half')
+            raise OSError("disk full")
+
+        with patch.object(hidden, "write_case_groups", side_effect=partly):
+            code, out = run_cli("drive", "--root", str(self.root))
+        self.assertEqual(2, code, out)
+        self.assertIn("hidden: disk full", out["error"])
+        self.assert_hidden_file_gone()
+        self.assertIs(real, hidden.write_case_groups)
+        nxt = drive(self.root)
+        self.assertEqual(["PBI-5"], pbis_of(nxt))
+        self.assertEqual([("PBI-3", 1, 0)], [(r["pbi"], r["hidden"], r["hidden_failed"]) for r in self.records()])
+        self.assert_hidden_file_gone()
+
+    def test_a_failed_hidden_record_write_does_not_write_the_wave_records_twice(self) -> None:
+        self.build(self.lock_and_launch(), HARDCODED)
+        with patch.object(hidden, "append_record", side_effect=OSError("disk full")):
+            code, out = run_cli("drive", "--root", str(self.root))
+        self.assertEqual(2, code, out)
+        self.assertIn("hidden: disk full", out["error"])
+        pending = saved(self.root)["pending_action"]
+        self.assertEqual("hidden", pending.get("stage"))
+        # Once storage is back, done reads the same result again and settles the wave once.
+        code, nxt = run_cli("done", "--root", str(self.root), "--launch-id", pending["launch_id"])
+        self.assertEqual(0, code, nxt)
+        self.assertEqual(["CO-1-FIX"], pbis_of(nxt))
+        lines = (self.root / "docs" / "pbi" / "record.jsonl").read_text(encoding="utf-8").splitlines()
+        wave = [e for e in map(json.loads, lines) if e.get("type") == "check" and e.get("stage") == "build" and e.get("pbi") in ("PBI-3", "PBI-4")]
+        self.assertEqual([("PBI-3", "fail"), ("PBI-4", "pass")], sorted((e["pbi"], e["result"]) for e in wave))
+        self.assertEqual([("PBI-3", 1, True)], [(r["pbi"], r["hidden_failed"], r["sent_back"]) for r in self.records()])
+        self.assert_hidden_file_gone()
+
+    def test_a_first_hidden_failure_after_the_fix_limit_is_still_sent_back_once(self) -> None:
+        # PBI-3 fails its shown cases, and so does its fix PBI: the fix limit is used up on ordinary failures.
+        check =self.build(self.lock_and_launch(), STUB)
+        self.assertEqual("wave", check.get("stage"))
+        fix = drive(self.root)
+        self.assertEqual(["CO-1-FIX"], pbis_of(fix))
+        self.build(fix, STUB)
+        fix = drive(self.root)
+        self.assertEqual(["CO-1-FIX"], pbis_of(fix))
+        (co,) = saved(self.root)["carry_overs"]
+        self.assertEqual(state.FIX_PBI_TRIES, co["tries"])
+        # The last fix passes the shown cases and fails R1's hidden cases for the first time: it is sent back.
+        self.build(fix, HARDCODED)
+        fix = drive(self.root)
+        run = saved(self.root)
+        self.assertEqual(["CO-1-FIX"], pbis_of(fix))
+        (co,) = run["carry_overs"]
+        self.assertEqual(("open", state.FIX_PBI_TRIES + 1), (co["status"], co["tries"]))
+        self.assertEqual([], run.get("unresolved") or [])
+        self.assertEqual([("CO-1-FIX", 1, True)], [(r["pbi"], r["hidden_failed"], r["sent_back"]) for r in self.records()])
+        # Failing R1's hidden cases again is held as unresolved.
+        self.build(fix, HARDCODED)
+        drive(self.root)
+        run = saved(self.root)
+        (co,) = run["carry_overs"]
+        self.assertEqual("unresolved", co["status"])
+        (item,) = run["unresolved"]
+        self.assertIn(actions.HIDDEN_AGAIN, item["reason"])
         self.assert_hidden_file_gone()
 
     def test_a_requirement_shared_by_two_pbis_counts_its_hidden_cases_once_and_fails_both(self) -> None:

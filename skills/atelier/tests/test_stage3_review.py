@@ -13,34 +13,60 @@ if str(SKILLS_DIR) not in sys.path:
     sys.path.insert(0, str(SKILLS_DIR))
 
 import conductor  # noqa: E402
-from atelier import actions  # noqa: E402
+from atelier import actions, hidden, state  # noqa: E402
+from tests.test_hidden import git, init_repo  # noqa: E402
 
 MUTATION = "mutate --report mutation.json app.py"
 UNIT = "python -m unittest"
 
 
 class FinalMutationExitCodeTests(unittest.TestCase):
-    """A failed mutation command does not stand for an ordinary command that has no row of its own."""
+    """The check's exit code stands for an ordinary command with no row only when no mutation command may have set it."""
 
-    def test_the_unlocked_result_drops_a_failed_mutation_runs_exit_code(self) -> None:
-        run = {"final_mutation": {"commands": [MUTATION]}}
-        result = {"exit_code": 1, "commands": [{"command": MUTATION, "exit_code": 1}]}
-        cleaned = actions.ordinary_final_result(run, result, [UNIT, MUTATION])
-        self.assertEqual((0, []), (cleaned["exit_code"], cleaned["commands"]))
+    RUN = {"final_mutation": {"commands": [MUTATION]}}
+    PENDING = {"final": {"groups": [], "unrun": [], "cases": {}}, "commands": [UNIT, MUTATION]}
+    # The check's exit code may be the mutation run's or the ordinary command's: nothing tells which.
+    UNKNOWN = (
+        {"exit_code": 1, "commands": [{"command": MUTATION, "exit_code": 1}]},
+        {"exit_code": 1, "commands": []},
+        {"exit_code": 1},
+    )
 
-    def test_the_check_exit_code_still_stands_for_an_ordinary_command_when_mutation_passed(self) -> None:
-        run = {"final_mutation": {"commands": [MUTATION]}}
-        result = {"exit_code": 4, "commands": [{"command": MUTATION, "exit_code": 0}]}
-        self.assertEqual(4, actions.ordinary_final_result(run, result, [UNIT, MUTATION])["exit_code"])
-        # Without the mutation run (or once it is settled), the result is as it was.
-        self.assertIs(result, actions.ordinary_final_result({}, result, [UNIT]))
+    def test_the_unlocked_result_is_refused_when_the_exit_code_may_be_the_mutation_runs(self) -> None:
+        for result in self.UNKNOWN:
+            with self.subTest(result=result), self.assertRaises(state.StateError):
+                actions.ordinary_final_result(self.RUN, result, [UNIT, MUTATION])
 
-    def test_the_locked_judgement_drops_a_failed_mutation_runs_exit_code(self) -> None:
-        run = {"final_mutation": {"commands": [MUTATION]}}
-        pending = {"final": {"groups": [], "unrun": [], "cases": {}}, "commands": [UNIT, MUTATION]}
-        result = {"exit_code": 1, "commands": [{"command": MUTATION, "exit_code": 1}]}
-        judged = actions.judge_final(Path("."), run, pending, result)
+    def test_the_locked_judgement_is_refused_when_the_exit_code_may_be_the_mutation_runs(self) -> None:
+        for result in self.UNKNOWN:
+            with self.subTest(result=result), self.assertRaises(state.StateError):
+                actions.judge_final(Path("."), self.RUN, self.PENDING, result)
+
+    def test_rows_for_each_command_decide_and_a_failed_mutation_row_counts_for_nothing(self) -> None:
+        rows = [{"command": UNIT, "exit_code": 0}, {"command": MUTATION, "exit_code": 1}]
+        cleaned = actions.ordinary_final_result(self.RUN, {"exit_code": 1, "commands": rows}, [UNIT, MUTATION])
+        self.assertEqual((0, [rows[0]]), (cleaned["exit_code"], cleaned["commands"]))
+        judged = actions.judge_final(Path("."), self.RUN, self.PENDING, {"exit_code": 1, "commands": rows})
         self.assertEqual((0, True, []), (judged["exit_code"], judged["commands_passed"], judged["rules"]))
+        failing = [{"command": UNIT, "exit_code": 3}, {"command": MUTATION, "exit_code": 1}]
+        self.assertEqual(3, actions.ordinary_final_result(self.RUN, {"exit_code": 3, "commands": failing}, [UNIT, MUTATION])["exit_code"])
+        judged = actions.judge_final(Path("."), self.RUN, self.PENDING, {"exit_code": 3, "commands": failing})
+        self.assertEqual((3, False), (judged["exit_code"], judged["commands_passed"]))
+
+    def test_the_check_exit_code_still_stands_for_an_ordinary_command_when_it_can(self) -> None:
+        # The mutation run passed in its own row, so the check's exit code is the ordinary command's.
+        result = {"exit_code": 4, "commands": [{"command": MUTATION, "exit_code": 0}]}
+        cleaned = actions.ordinary_final_result(self.RUN, result, [UNIT, MUTATION])
+        self.assertEqual(4, cleaned["exit_code"])
+        # Cleaning a cleaned result again keeps it (finish_final_check reads the result the record went by).
+        self.assertEqual(4, actions.ordinary_final_result(self.RUN, cleaned, [UNIT, MUTATION])["exit_code"])
+        judged = actions.judge_final(Path("."), self.RUN, self.PENDING, result)
+        self.assertEqual((4, False), (judged["exit_code"], judged["commands_passed"]))
+        # A check that passed passed every command; without the mutation run, the result is as it was.
+        self.assertEqual(0, actions.ordinary_final_result(self.RUN, {"exit_code": 0}, [UNIT, MUTATION])["exit_code"])
+        self.assertEqual(0, actions.judge_final(Path("."), self.RUN, self.PENDING, {"exit_code": 0})["exit_code"])
+        self.assertIs(result, actions.ordinary_final_result({}, result, [UNIT]))
+        self.assertEqual(1, actions.judge_final(Path("."), {}, {**self.PENDING, "commands": [UNIT]}, {"exit_code": 1})["exit_code"])
 
 
 class FinalMutationWithUnrunCasesTests(unittest.TestCase):
@@ -102,6 +128,73 @@ class HiddenSendBackPerRequirementTests(unittest.TestCase):
         self.assertEqual({"CO-1-FIX"}, conductor._note_hidden_send_backs(run, {"CO-1-FIX": ["R2", "R2"]}))
         self.assertEqual(["R1", "R2"], run["hidden_sent_back_requirements"])
         self.assertEqual(["PBI-3", "PBI-4"], run["hidden_sent_back"])
+
+
+    def test_a_first_hidden_failure_past_the_fix_limit_gets_its_send_back(self) -> None:
+        # CO-1-FIX used its tries on ordinary failures, then passed them and failed R2's hidden cases for the first time.
+        run = self.run_with_fix()
+        run["carry_overs"][0]["tries"] = state.FIX_PBI_TRIES
+        run["pbis"].append({"id": "PBI-9", "status": "pending", "depends_on": []})
+        run["pbis"][2].update({"checks": [UNIT], "level": "L2"})
+        with mock.patch.object(conductor, "_reroute"):
+            self.assertEqual("carried_next", conductor._carry_failed_check(run, [], {"CO-1-FIX"}))
+        fix = run["pbis"][2]
+        self.assertEqual(("pending", "open"), (fix["status"], run["carry_overs"][0]["status"]))
+        self.assertEqual(state.FIX_PBI_TRIES + 1, run["carry_overs"][0]["tries"])
+        self.assertEqual("L3", fix["level"])
+        self.assertEqual([], run.get("unresolved") or [])
+
+    def test_an_ordinary_failure_past_the_fix_limit_is_still_held(self) -> None:
+        run = self.run_with_fix()
+        run["carry_overs"][0]["tries"] = state.FIX_PBI_TRIES
+        run["pbis"].append({"id": "PBI-9", "status": "pending", "depends_on": []})
+        conductor._carry_failed_check(run, [], set())
+        self.assertEqual("unresolved", run["carry_overs"][0]["status"])
+        (item,) = run["unresolved"]
+        self.assertEqual("CO-1", item["carry_over"])
+
+
+class HiddenLeftoversTests(unittest.TestCase):
+    """The files a hidden check leaves are compared once every copy is removed."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        init_repo(self.root)
+        folder = self.root / "acceptance"
+        folder.mkdir()
+        for name in ("test_a.py", "test_b.py"):
+            (folder / name).write_text("x = 1\n", encoding="utf-8")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "lock")
+
+    def judge(self) -> dict:
+        groups = [
+            {"file": f"acceptance/test_{n}_hidden.py", "junit": str(self.root / f"{n}.xml"), "requirements": [], "before": self.before}
+            for n in ("a", "b")
+        ]
+        return actions.judge_hidden(self.root, {}, {"hidden": {"groups": groups, "targets": []}})
+
+    def make_copies(self) -> None:
+        self.before = hidden.files_before(self.root, "acceptance")
+        for n in ("a", "b"):
+            (self.root / "acceptance" / f"test_{n}_hidden.py").write_text("x = 2\n", encoding="utf-8")
+
+    def test_two_copies_in_one_folder_are_not_each_others_leftovers(self) -> None:
+        self.make_copies()
+        verdict = self.judge()
+        self.assertEqual(([], []), (verdict["fault"], verdict["leftovers"]))
+        self.assertEqual("", git(self.root, "status", "--porcelain", "--untracked-files=all"))
+
+    def test_a_stray_file_still_stops_the_check(self) -> None:
+        self.make_copies()
+        (self.root / "acceptance" / "stray.txt").write_text("left\n", encoding="utf-8")
+        verdict = self.judge()
+        self.assertEqual(["acceptance/stray.txt"], verdict["leftovers"])
+        (fault,) = verdict["fault"]
+        self.assertIn("acceptance/stray.txt", fault)
+        self.assertNotIn("_hidden", fault)
 
 
 if __name__ == "__main__":

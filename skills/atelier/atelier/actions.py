@@ -370,14 +370,26 @@ def _final_mutation(run_root: Path, run: dict[str, Any], results_dir: str) -> li
     return filled
 
 
+# The key of a final check result whose mutation rows and exit code _without_final_mutation already took out.
+_ORDINARY_ONLY = "mutation_left_out"
+
+
 def _unreported_exit_code(result: dict[str, Any], mutation_commands: set[str]) -> Any:
     """The exit code that stands for the commands with no row of their own in a check's result: the check's own exit
-    code, unless a mutation command's own row shows it failed. The check's exit code may then be that command's, and a
-    mutation command's exit code counts for nothing, so 0 stands for them."""
-    rows = [c for c in result.get("commands") or [] if isinstance(c, dict)]
-    if any(str(c.get("command")) in mutation_commands and c.get("exit_code") for c in rows):
-        return 0
-    return result.get("exit_code")
+    code. When the check also ran mutation commands, that code stands for the others only when it is 0 or when every
+    mutation command has its own row with exit code 0; otherwise it may be a mutation command's (which counts for
+    nothing) or another command's, and nothing tells which: the result is refused (state.StateError) rather than taken
+    as passed or failed. drive writes a row for each command."""
+    code = result.get("exit_code")
+    if not mutation_commands or not code:
+        return code
+    rows = {str(c.get("command")): c.get("exit_code") for c in result.get("commands") or [] if isinstance(c, dict)}
+    if all(rows.get(c) == 0 for c in mutation_commands):
+        return code
+    raise state.StateError(
+        "the final check's result must give each command its own exit_code: its exit code may be the mutation "
+        "run's, so it cannot stand for a command with no row (run the check again with drive)"
+    )
 
 
 def _without_final_mutation(
@@ -386,7 +398,9 @@ def _without_final_mutation(
     """The final check's result without the mutation commands: their rows are dropped and their exit codes count for
     nothing. A result judged on locked cases (judge_final) already has the right exit code. For the rest it is the first
     failing other command's, else, when another command has no row of its own, the exit code that stands for it
-    (_unreported_exit_code), else 0."""
+    (_unreported_exit_code), else 0. A result this has already cleaned is returned as it is."""
+    if result.get(_ORDINARY_ONLY):
+        return result
     rows = [c for c in result.get("commands") or [] if isinstance(c, dict) and str(c.get("command")) not in mutation_commands]
     if "cases" in result:
         return {**result, "commands": rows}
@@ -399,7 +413,7 @@ def _without_final_mutation(
         code = _unreported_exit_code(result, mutation_commands) or 0
     else:
         code = 0
-    return {**result, "commands": rows, "exit_code": code}
+    return {**result, "commands": rows, "exit_code": code, _ORDINARY_ONLY: True}
 
 
 def ordinary_final_result(
@@ -595,8 +609,9 @@ def judge_final(run_root: Path, run: dict[str, Any], pending: dict[str, Any], re
     run; one that did not pass fails the final check. The other commands stay in "commands". Returns the result with
     "exit_code" (the first failed other command's, else 1 when a case did not pass, else 0), "commands_passed" (the
     other commands passed) and "cases": each case -> {"end", "command", "items", "why"}. When another command the check
-    ran (pending["commands"]) has no exit code of its own in the result, the check's own exit code stands for it, unless
-    the final check's mutation run failed in its own row (_unreported_exit_code).
+    ran (pending["commands"]) has no exit code of its own in the result, the check's own exit code stands for it when
+    nothing else may have set it; a result where the final check's mutation run may have is refused
+    (_unreported_exit_code, state.StateError).
     """
     final = pending.get("final") or {}
     groups = [g for g in final.get("groups") or [] if isinstance(g, dict)]
@@ -2228,45 +2243,62 @@ def make_hidden_check(run_root: Path, run: dict[str, Any], targets: list[dict[st
             rows[rid] = cases
             files.setdefault(str(target["file"]), []).append(rid)
     groups: list[dict[str, Any]] = []
-    for file, rids in files.items():
-        shown = [case for rid in rids for case in _shown_cases(run, rid)]
-        before = hidden.files_before(run_root, _hidden_folder(file))
-        rel, problems = hidden.write_case_file(
-            run_root,
-            file,
-            shown,
-            [case for rid in rids for case in rows[rid]],
-            groups=[(_shown_cases(run, rid), rows[rid]) for rid in rids],
-        )
-        label = "要件 " + ", ".join(rids)
-        if rel is None:
-            notes += [f"{label}: {p}" for p in problems]
-            for rid in rids:
-                rows.pop(rid, None)
-            continue
-        junit = (out_dir / f"{len(groups) + 1}.xml").as_posix()
-        unsafe = "".join(dict.fromkeys(acceptance.unsafe_path(rel) + acceptance.unsafe_path(junit)))
-        if unsafe:
-            hidden.remove_case_file(run_root, rel, before)
-            notes.append(f"{label}: 控えのファイルか JUnit XML の置き先のパスに、シェルが読み替える文字 {unsafe} があるため流さなかった")
-            for rid in rids:
-                rows.pop(rid, None)
-            continue
-        groups.append({
-            "file": rel,
-            "locked": file,
-            "junit": junit,
-            "command": acceptance.fill_command(command, rel, junit),
-            "requirements": list(rids),
-            "before": before,
-        })
+    # Every folder's untracked files are taken before any copy is made, so that no copy is another's leftover.
+    baselines: dict[str, list[str]] = {}
+    for file in files:
+        folder = _hidden_folder(file)
+        if folder not in baselines:
+            baselines[folder] = hidden.files_before(run_root, folder)
+    # The copies this attempt made (one is listed before it is written, so that a partly written one goes too); a
+    # file that was there before is never one of them (write_case_groups does not write over it).
+    created: list[tuple[str, list[str]]] = []
     try:
+        for file, rids in files.items():
+            before = baselines[_hidden_folder(file)]
+            dest = hidden.hidden_name(file)
+            mine = not (run_root / dest).exists()
+            if mine:
+                created.append((dest, before))
+            rel, problems, skipped = hidden.write_case_groups(run_root, file, [(_shown_cases(run, rid), rows[rid]) for rid in rids])
+            for index in sorted(skipped):
+                notes += [f"要件 {rids[index]}: {p}" for p in skipped[index]]
+                rows.pop(rids[index], None)
+            written = [rid for index, rid in enumerate(rids) if index not in skipped]
+            label = "要件 " + ", ".join(written or rids)
+            if rel is None:
+                if mine:
+                    created.pop()
+                notes += [f"{label}: {p}" for p in problems]
+                for rid in rids:
+                    rows.pop(rid, None)
+                continue
+            junit = (out_dir / f"{len(groups) + 1}.xml").as_posix()
+            unsafe = "".join(dict.fromkeys(acceptance.unsafe_path(rel) + acceptance.unsafe_path(junit)))
+            if unsafe:
+                hidden.remove_case_file(run_root, rel, before)
+                if mine:
+                    created.pop()
+                notes.append(f"{label}: 控えのファイルか JUnit XML の置き先のパスに、シェルが読み替える文字 {unsafe} があるため流さなかった")
+                for rid in written:
+                    rows.pop(rid, None)
+                continue
+            groups.append({
+                "file": rel,
+                "locked": file,
+                "junit": junit,
+                "command": acceptance.fill_command(command, rel, junit),
+                "requirements": written,
+                "before": before,
+            })
         out_dir.mkdir(parents=True, exist_ok=True)
         values = hidden.write_values(base, check_id, seed, rows) if rows else None
     except BaseException:
         # No check is kept for this attempt, so the hidden copies it wrote go too: a retry writes them anew.
-        for group in groups:
-            hidden.remove_case_file(run_root, group["file"], group["before"])
+        for dest, before in created:
+            try:
+                hidden.remove_case_file(run_root, dest, before)
+            except (state.StateError, OSError):
+                pass
         raise
     return {
         "action": "check",
@@ -2315,8 +2347,8 @@ def judge_hidden(run_root: Path, run: dict[str, Any], pending: dict[str, Any]) -
     failure fails every one of those PBIs.
 
     Returns {"fault", "pbis" (PBI -> shown, hidden, hidden_failed, for the PBIs whose hidden cases ran),
-    "failed_pbis", "failed_requirements" (each failed PBI -> the requirements whose hidden cases it failed), "notes"}.
-    Nothing in it holds a value or a type.
+    "failed_pbis", "failed_requirements" (each failed PBI -> the requirements whose hidden cases it failed), "notes",
+    "leftovers" (the files left over, relative to the work root)}. Nothing in it holds a value or a type.
     """
     run_root = Path(run_root)
     info = pending.get("hidden") or {}
@@ -2349,14 +2381,16 @@ def judge_hidden(run_root: Path, run: dict[str, Any], pending: dict[str, Any]) -
             ran[rid] = ran.get(rid, 0) + 1
             if kind != "passed":
                 failed[rid] = failed.get(rid, 0) + 1
-    leftovers: list[str] = []
+    found: list[str] = []
     for group in groups:
-        leftovers += hidden.remove_case_file(run_root, str(group["file"]), group.get("before") or [])
+        found += hidden.remove_case_file(run_root, str(group["file"]), group.get("before") or [])
+    # Compared once every copy is removed: a copy that another copy's removal found in the same folder is gone now.
+    leftovers = sorted({p for p in found if (run_root / p).exists()})
     changed = locks.violated(locks.wave_changes(run_root, run)) if run.get("lock") else []
     restored = locks.restore(run_root, run, changed) if changed else []
     fault: list[str] = []
     if leftovers:
-        fault.append("控えを流した後に、消せない余計なファイルが鍵のフォルダに残った: " + ", ".join(sorted(set(leftovers))))
+        fault.append("控えを流した後に、消せない余計なファイルが鍵のフォルダに残った: " + ", ".join(leftovers))
     if changed:
         fault.append("控えを流した後に、鍵のファイルが鍵のコミットと違った（鍵のコミットの中身に戻した）: " + ", ".join(restored or changed))
     pbis: dict[str, dict[str, int]] = {}
@@ -2376,6 +2410,7 @@ def judge_hidden(run_root: Path, run: dict[str, Any], pending: dict[str, Any]) -
     failed_requirements = {pid: rids for pid, rids in failed_requirements.items() if rids}
     return {
         "fault": fault,
+        "leftovers": leftovers,
         "pbis": pbis,
         "failed_pbis": [pid for pid in pbis if pid in failed_requirements],
         "failed_requirements": failed_requirements,
@@ -2385,10 +2420,14 @@ def judge_hidden(run_root: Path, run: dict[str, Any], pending: dict[str, Any]) -
 
 def record_hidden(run_root: Path, run: dict[str, Any], pending: dict[str, Any], verdict: dict[str, Any], sent_back: set[str]) -> None:
     """Keep a hidden check outside the work tree: one line per PBI in hidden.base_dir's record.jsonl (hardcoded is
-    null within the run). The run keeps the counts and the notes only, for the report."""
+    null within the run). The run keeps the counts and the notes only, for the report. A line already there for the
+    PBI and the wave (an earlier try of the same completion) is not written again."""
     base = hidden.base_dir(Path(run_root), run["run_id"])
     wave = len(run.get("wave_cases") or [])
+    written = {r.get("pbi") for r in hidden.read_records(base, run["run_id"]) if r.get("wave") == wave}
     for pid, entry in verdict["pbis"].items():
+        if pid in written:
+            continue
         hidden.append_record(base, {
             "run": run["run_id"],
             "wave": wave,

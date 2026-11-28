@@ -630,13 +630,34 @@ def _ending(line: str) -> str:
     return line[len(line.rstrip("\r\n")):]
 
 
-def _with_comma(body: str, comma: bool) -> str:
-    stripped = body.rstrip()
+def _code_end(line: str, python: bool) -> int:
+    """Where a line of code ends before its trailing comment (# in Python, // elsewhere, outside strings); the
+    line's length when it has none."""
+    mark = "#" if python else "//"
+    strings = [(m.start(), m.end()) for m in _STRING.finditer(line)]
+    pos = line.find(mark)
+    while pos >= 0:
+        if not any(s <= pos < e for s, e in strings):
+            return pos
+        pos = line.find(mark, pos + 1)
+    return len(line)
+
+
+def _code(line: str, python: bool) -> str:
+    """A line of code without its trailing comment and the spaces around it."""
+    return line[:_code_end(line, python)].rstrip()
+
+
+def _with_comma(body: str, comma: bool, python: bool = True) -> str:
+    """body with a comma after its code, or without one, before a trailing comment when it has one."""
+    cut = _code_end(body, python)
+    code, rest = body[:cut], body[cut:]
+    stripped = code.rstrip()
     has = stripped.endswith(",")
     if comma and not has:
-        return stripped + "," + body[len(stripped):]
+        return stripped + "," + code[len(stripped):] + rest
     if not comma and has:
-        return stripped[:-1] + body[len(stripped):]
+        return stripped[:-1] + code[len(stripped):] + rest
     return body
 
 
@@ -651,13 +672,13 @@ def _usable(cases: Any) -> list[dict[str, Any]]:
     return [c for c in cases or [] if isinstance(c, dict) and c.get("id") and isinstance(c.get("values"), dict)]
 
 
-def _list_item(lines: list[str], first: int, last: int) -> bool:
+def _list_item(lines: list[str], first: int, last: int, python: bool = True) -> bool:
     """True when the rows from first to last stand as the items of a list without a comma after the last one: the
-    line before them opens a list or ends an item, or the line after them closes a list."""
-    if lines[last].rstrip().endswith(";"):
+    line before them opens a list or ends an item, or the line after them closes a list (comments left out)."""
+    if _code(lines[last], python).endswith(";"):
         return False
-    before = next((lines[i].rstrip() for i in range(first - 1, -1, -1) if lines[i].strip()), "")
-    after = next((lines[i].strip() for i in range(last + 1, len(lines)) if lines[i].strip()), "")
+    before = next((_code(lines[i], python) for i in range(first - 1, -1, -1) if _code(lines[i], python).strip()), "")
+    after = next((_code(lines[i], python).strip() for i in range(last + 1, len(lines)) if _code(lines[i], python).strip()), "")
     return before.endswith(("[", "(", ",")) or after.startswith(("]", ")"))
 
 
@@ -704,11 +725,11 @@ def _hidden_lines(
     template = lines[model].rstrip("\r\n")
     spans = _id_spans(template, [str(case["id"])])
     order = sorted(row_lines)
-    ends = [lines[i].rstrip("\r\n").rstrip().endswith(",") for i in order]
+    ends = [_code(lines[i], python).endswith(",") for i in order]
     # Rows that are items of a list (a parametrize list, even one of a single item without a comma) keep their
     # commas: every hidden row but the last has one, and the last has one when the last shown row had one or other
     # lines stand between the shown rows (they follow the hidden rows). Rows that are not (a Gherkin table) get none.
-    listed = not _table_line(template) and (any(ends) or _list_item(lines, order[0], order[-1]))
+    listed = not _table_line(template) and (any(ends) or _list_item(lines, order[0], order[-1], python))
     between = any(lines[i].strip() for i in range(order[0] + 1, order[-1]) if i not in row_lines)
     at_end = _ending(lines[order[0]])
     row_end = _ending(lines[model]) or at_end or newline
@@ -723,7 +744,7 @@ def _hidden_lines(
             out = out[:s] + new + out[e:]
         last = n == len(rows) - 1
         if listed:
-            out = _with_comma(out, (ends[-1] or between) if last else True)
+            out = _with_comma(out, (ends[-1] or between) if last else True, python)
         made.append(out + (at_end if last else row_end))
     return (order[0], made, set(row_lines)), []
 
@@ -748,42 +769,58 @@ def write_case_file(
     groups, when several requirements share the file: one (shown cases, hidden rows) pair per requirement, each
     rewritten on its own, so that its hidden rows come from a model among its own shown rows and stand where its
     first shown row stood (in its own scenario outline or list). shown_cases and rows are then not read; without
-    groups they are one pair.
+    groups they are one pair. A pair whose rows cannot be written leaves its shown rows as they are and its reasons
+    in the list; the file is made when another pair was written (write_case_groups tells which pairs were).
     """
+    pairs = [(shown_cases, rows)] if groups is None else list(groups)
+    rel, problems, skipped = write_case_groups(root, locked_file, pairs)
+    return rel, [*problems, *(p for index in sorted(skipped) for p in skipped[index])]
+
+
+def write_case_groups(
+    root: Path, locked_file: str, groups: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]]
+) -> tuple[str | None, list[str], dict[int, list[str]]]:
+    """write_case_file for one (shown cases, hidden rows) pair per requirement: (the new file's path relative to root
+    or None, the Japanese reasons no file was made, each pair whose rows were not written -> its reasons). A pair
+    without hidden rows is neither written nor skipped. The file is made when one pair was written."""
     src = _inside(root, locked_file)
     rel = hidden_name(locked_file)
     dst = _inside(root, rel)
     if src is None or dst is None:
-        return None, ["鍵のかかった受け入れテストのファイルのパスがリポジトリの中の相対パスでないため作れなかった"]
+        return None, ["鍵のかかった受け入れテストのファイルのパスがリポジトリの中の相対パスでないため作れなかった"], {}
     if not src.is_file():
-        return None, ["鍵のかかった受け入れテストのファイルが無いため作れなかった"]
+        return None, ["鍵のかかった受け入れテストのファイルが無いため作れなかった"], {}
     if dst.exists():
-        return None, ["控えのファイルの名前のファイルが既にあるため作れなかった"]
-    pairs = [(shown_cases, rows)] if groups is None else list(groups)
-    pairs = [(_usable(shown), list(hidden_rows or [])) for shown, hidden_rows in pairs]
+        return None, ["控えのファイルの名前のファイルが既にあるため作れなかった"], {}
+    pairs = [(_usable(shown), list(hidden_rows or [])) for shown, hidden_rows in groups]
     if not any(hidden_rows for _, hidden_rows in pairs):
-        return None, ["控えのケースが無いため作れなかった"]
+        return None, ["控えのケースが無いため作れなかった"], {}
     try:
         text = src.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
-        return None, ["鍵のかかった受け入れテストのファイルを UTF-8 として読めないため作れなかった"]
+        return None, ["鍵のかかった受け入れテストのファイルを UTF-8 として読めないため作れなかった"], {}
     lines = text.splitlines(keepends=True)
     ids = [str(c["id"]) for shown, _ in pairs for c in shown]
     python = src.suffix == ".py"
     newline = "\r\n" if "\r\n" in text else "\n"
     placed: dict[int, list[str]] = {}
     dropped: set[int] = set()
-    for shown, hidden_rows in pairs:
+    skipped: dict[int, list[str]] = {}
+    for index, (shown, hidden_rows) in enumerate(pairs):
         if not hidden_rows:
             continue
         written, problems = _hidden_lines(lines, shown, ids, hidden_rows, python, newline)
         if written is None:
-            return None, problems
+            skipped[index] = problems
+            continue
         first, made, taken = written
         if taken & dropped:
-            return None, ["見せたケースの行が 2 つの要件で重なるため作れなかった"]
+            skipped[index] = ["見せたケースの行が 2 つの要件で重なるため作れなかった"]
+            continue
         dropped |= taken
         placed[first] = made
+    if not placed:
+        return None, [], skipped
     body: list[str] = []
     for index, line in enumerate(lines):
         if index in placed:
@@ -791,7 +828,7 @@ def write_case_file(
         elif index not in dropped:
             body.append(line)
     dst.write_bytes("".join(body).encode("utf-8"))
-    return rel, []
+    return rel, [], skipped
 
 
 # --- Removing the hidden case file ---------------------------------------------------------------------------------
@@ -842,7 +879,8 @@ def _derived(path: str, stem: str) -> bool:
 def remove_case_file(root: Path, path: str, before: Iterable[str]) -> list[str]:
     """Delete a hidden case file and the files that came from its name (caches and the like, untracked, ignored or
     not, in its folder and below), and return the untracked, not ignored files of the folder that were not there
-    before, with the hidden file itself when it could not be deleted (ignored or not), sorted; [] when there are
+    before, the ignored ones that came from its name and could not be deleted, and the hidden file itself when it
+    could not be deleted (ignored or not), sorted; [] when there are
     none. before: files_before(root, folder) taken before the file was made; a file named in it is never deleted
     (untracked(root, folder) also works, but then an ignored file that was already there is not kept).
 
@@ -885,6 +923,7 @@ def remove_case_file(root: Path, path: str, before: Iterable[str]) -> list[str]:
                 break
             d = d.parent
     left = {p for p in untracked(root, folder) if p not in had}
+    left |= {p for p in untracked(root, folder, ignored=True) if p not in had and _derived(p, stem)}
     if target.exists():
         left.add(rel)
     return sorted(left)

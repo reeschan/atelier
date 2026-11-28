@@ -365,12 +365,35 @@ def _cmd_next(args: argparse.Namespace) -> dict[str, Any]:
     return act
 
 
+def _records_of_check(root: Path, check_id: str) -> set[str | None]:
+    """The PBIs (None for a wave's own record) of the check records already written for check_id."""
+    path = state.record_path(root)
+    try:
+        text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    except OSError:
+        return set()
+    found: set[str | None] = set()
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "check" and event.get("check") == check_id:
+            found.add(event.get("pbi"))
+    return found
+
+
 def _append_check_records_for_wave(
     root: Path,
     run: dict[str, Any],
     result: dict[str, Any],
     exit_code: int,
+    check_id: str | None = None,
 ) -> None:
+    """One check record per PBI the wave check checked (one for the wave when none). With check_id (the hidden check
+    that settles the wave), each record carries it and a record already written for it is not written again."""
+    written = _records_of_check(root, check_id) if check_id else set()
+    mark = {"check": check_id} if check_id else {}
     checked_pbis = [p for p in run.get("pbis", []) if p.get("status") in ("built", "failed")]
     failed_ids = set(result.get("failed_pbis") or [])
     # Known (the key is there) even when empty: a failure laid on no PBI is left unresolved and the PBIs pass.
@@ -381,7 +404,10 @@ def _append_check_records_for_wave(
 
     if not checked_pbis:
         rules = raw_rules or ([] if exit_code == 0 else ["G9"])
+        if None in written:
+            return
         hits = _try_append_record(root, {
+            **mark,
             "type": "check",
             "pbi": None,
             "rules": rules,
@@ -406,7 +432,10 @@ def _append_check_records_for_wave(
         rules = [] if passed else (raw_rules or ["G9"])
         model = (pbi.get("last_step") or {}).get("model") or ""
         level = pbi.get("level") or "unknown"
+        if pid in written:
+            continue
         hits = _try_append_record(root, {
+            **mark,
             "type": "check",
             "pbi": pid,
             "rules": rules,
@@ -498,13 +527,14 @@ def _lay_failed_commands(
     return ids, laid
 
 
-def _carry_failed_check(run: dict[str, Any], failed_commands: list[str]) -> str:
+def _carry_failed_check(run: dict[str, Any], failed_commands: list[str], first_hidden: set[str] | None = None) -> str:
     """Carry a failed wave check over instead of stopping, and name the event that follows.
 
     The failed PBIs become a carry-over. While PBIs are left, a fix PBI goes before them (a failed fix PBI
     is tried once more one level up); after the last wave the carry-over waits for the fix stage. A fix PBI
     that failed past its tries is left unresolved without asking the user: it, its carry-over's PBIs and the
-    PBIs that depend on them are held, and the run goes on with the PBIs that do not.
+    PBIs that depend on them are held, and the run goes on with the PBIs that do not. A fix PBI in first_hidden
+    (it failed only hidden cases that never sent a PBI back) gets that one send-back past its tries.
     """
     output = run.get("last_check_failure") or ""
     failed = [p for p in run.get("pbis", []) if p.get("status") == "failed"]
@@ -516,7 +546,7 @@ def _carry_failed_check(run: dict[str, Any], failed_commands: list[str]) -> str:
             continue
         co["output"] = output
         co["commands"] = failed_commands or co["commands"]
-        if co["tries"] >= state.FIX_PBI_TRIES:
+        if co["tries"] >= state.FIX_PBI_TRIES and fix["id"] not in (first_hidden or set()):
             _leave_carry_over_unresolved(run, co, fix)
         else:
             retried.append((fix, co))
@@ -670,12 +700,17 @@ def _handle_check_done(
         if s == "fixing":
             flow.apply_event(run, "fixes_built")
         final_commands = list((pending or {}).get("commands") or []) or None
-        if (pending or {}).get("final") is not None:
-            # A locked run: the locked cases it had to see pass go by their JUnit XML, not the acceptance exit codes.
-            result = actions.judge_final(root, run, pending or {}, result)
-        else:
-            # The final check's one mutation run is not the check's: the record goes by the ordinary commands.
-            result = actions.ordinary_final_result(run, result, final_commands)
+        try:
+            if (pending or {}).get("final") is not None:
+                # A locked run: the locked cases it had to see pass go by their JUnit XML, not the acceptance exit
+                # codes.
+                result = actions.judge_final(root, run, pending or {}, result)
+            else:
+                # The final check's one mutation run is not the check's: the record goes by the ordinary commands.
+                result = actions.ordinary_final_result(run, result, final_commands)
+        except state.StateError as exc:
+            # A result that cannot tell the ordinary commands' outcome: the check stays pending.
+            raise ConductorError(str(exc)) from exc
         exit_code = result["exit_code"]
         rules = [str(r) for r in (result.get("rules") or ([] if exit_code == 0 else ["G9"]))]
         hits = _try_append_record(root, {
@@ -814,6 +849,8 @@ def _settle_hidden_check(root: Path, run: dict[str, Any], pending: dict[str, Any
             "runner": "check",
             "violations": [{"rule": actions.HIDDEN_FAULT_RULE, "detail": detail}],
             "detail": f"{actions.HIDDEN_FAULT_RULE}: {detail}",
+            # A retry is refused while one of them is still there (the next check's baseline would take it in).
+            "leftover_files": list(verdict.get("leftovers") or []),
         }
         flow.apply_event(run, "guard_violation")
         return
@@ -823,6 +860,7 @@ def _settle_hidden_check(root: Path, run: dict[str, Any], pending: dict[str, Any
     result: dict[str, Any] = {"exit_code": exit_code, "output": str(deferred.get("output") or ""), "rules": list(deferred.get("rules") or [])}
     if "failed_pbis" in deferred:
         result["failed_pbis"] = list(deferred["failed_pbis"])
+    _, failed_ordinary = _wave_outcome(run, result, exit_code)
     failed_hidden = list(verdict["failed_pbis"])
     if failed_hidden:
         note = "\n".join([actions.HIDDEN_HEADER, *(f"- {pid}: {actions.HIDDEN_NOTE}" for pid in failed_hidden)])
@@ -833,7 +871,14 @@ def _settle_hidden_check(root: Path, run: dict[str, Any], pending: dict[str, Any
         result["exit_code"] = exit_code
     failed_requirements = verdict.get("failed_requirements") or {}
     by_pbi = {pid: [str(r) for r in failed_requirements.get(pid) or []] for pid in failed_hidden}
-    _settle_wave(root, run, result, exit_code, list(deferred.get("failed_commands") or []), by_pbi)
+    # A PBI that failed only its hidden cases, of requirements that never sent one back: its first send-back.
+    first_hidden = {
+        pid for pid, rids in by_pbi.items() if pid not in failed_ordinary and not _hidden_sent_back_before(run, rids)
+    }
+    _settle_wave(
+        root, run, result, exit_code, list(deferred.get("failed_commands") or []), by_pbi,
+        first_hidden=first_hidden, check_id=str(pending.get("launch_id") or "") or None,
+    )
     sent_back = _note_hidden_send_backs(run, by_pbi)
     try:
         actions.record_hidden(root, run, pending, verdict, sent_back)
@@ -891,11 +936,16 @@ def _settle_wave(
     exit_code: int,
     failed_commands: list[str],
     failed_hidden: dict[str, list[str]] | None = None,
+    *,
+    first_hidden: set[str] | None = None,
+    check_id: str | None = None,
 ) -> None:
     """Settle a wave check: record each PBI's check, then pass the wave on or carry the failed PBIs over (a fix PBI that
     failed its hidden cases again is left unresolved first, _hold_hidden_again; failed_hidden is each PBI the hidden
-    cases failed -> those requirements)."""
-    _append_check_records_for_wave(root, run, result, exit_code)
+    cases failed -> those requirements). first_hidden: the fix PBIs that failed only hidden cases never sent back
+    before, which are built again past the fix limit (_carry_failed_check). check_id: the hidden check that settles the
+    wave, which marks its records so that a retry of its completion does not write them twice."""
+    _append_check_records_for_wave(root, run, result, exit_code, check_id)
     if exit_code == 0:
         run["last_check_failure"] = ""
         run["last_failed_rules"] = []
@@ -927,7 +977,7 @@ def _settle_wave(
         # A fix PBI that passed in a failed wave still settles its carry-over.
         state.settle_passed_fix_pbis(run)
         _hold_hidden_again(run, dict(failed_hidden or {}))
-        flow.apply_event(run, _carry_failed_check(run, failed_commands))
+        flow.apply_event(run, _carry_failed_check(run, failed_commands, first_hidden or set()))
     _lock_passed_e2e(root, run)
 
 
@@ -2333,6 +2383,11 @@ def _cmd_answer(args: argparse.Namespace) -> dict[str, Any]:
     elif s == "asking_guard":
         issue = run.get("guard_issue") or {}
         if choice in ("retry", "resume"):
+            remaining = [str(p) for p in issue.get("leftover_files") or [] if (root / str(p)).exists()]
+            if remaining:
+                raise ConductorError(
+                    "remove the files the hidden check left in the locked folder before retrying: " + ", ".join(remaining)
+                )
             for entry in issue.get("launches") or [issue]:
                 if entry.get("rule") != "G3" or not entry.get("runner"):
                     continue

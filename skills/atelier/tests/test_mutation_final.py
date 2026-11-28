@@ -210,14 +210,31 @@ class FinalMutationTests(unittest.TestCase):
         (entry,) = self.fix_records()
         self.assertEqual(("pass", []), (entry["result"], entry["rules"]))
 
-    def test_a_failed_mutation_row_does_not_fail_an_ordinary_command_with_no_row(self) -> None:
+    def test_a_result_that_cannot_tell_the_ordinary_commands_outcome_is_refused(self) -> None:
         self.to_fix_approval()
         act = self.fix_stage({"app.py": FIXED})
-        *_, mutating = act["commands"]
+        *ordinary, mutating = act["commands"]
         proc = subprocess.run(mutating, shell=True, cwd=str(self.root), capture_output=True)
         self.assertEqual(1, proc.returncode)
-        # Only the mutation command has a row: its exit code is the check's, and the ordinary commands have none.
-        write_result_for(act, {"exit_code": 1, "commands": [{"command": mutating, "exit_code": 1}]})
+        # The check's exit code may be the mutation command's or an ordinary command's: with only the mutation row,
+        # or no row at all, nothing tells which, so the result is neither a pass nor a failure.
+        for label, given in (
+            ("only the mutation row", {"exit_code": 1, "commands": [{"command": mutating, "exit_code": 1}]}),
+            ("no rows", {"exit_code": 1}),
+        ):
+            with self.subTest(label):
+                write_result_for(act, given)
+                code, out = run_cli("done", "--root", str(self.root), "--launch-id", act["launch_id"])
+                self.assertEqual(2, code, out)
+                self.assertIn("must give each command its own exit_code", out["error"])
+                run = self.saved()
+                self.assertEqual("final_checking", run["state"])
+                self.assertIsNone(run.get("final_check"))
+                self.assertEqual("final-", run["pending_action"]["launch_id"][:6])
+                self.assertEqual([], self.fix_records())
+        # With a row for each command, the failed mutation run does not fail the ordinary commands.
+        rows = [{"command": c, "exit_code": 0} for c in ordinary] + [{"command": mutating, "exit_code": 1}]
+        write_result_for(act, {"exit_code": 1, "commands": rows})
         code, out = run_cli("done", "--root", str(self.root), "--launch-id", act["launch_id"])
         self.assertEqual((0, "done"), (code, out.get("action")), out)
         run = self.saved()
