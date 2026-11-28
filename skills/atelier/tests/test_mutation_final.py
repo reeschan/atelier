@@ -196,6 +196,35 @@ class FinalMutationTests(unittest.TestCase):
         self.assertEqual(backlog.TRIED["mutation_survivor"], survivors[0]["tried"])
         self.assertEqual(["app.py"], survivors[0]["affects"]["files"])
 
+    def fix_records(self) -> list[dict]:
+        path = self.root / "docs" / "pbi" / "record.jsonl"
+        lines = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        return [e for e in lines if e.get("type") == "check" and e.get("stage") == "fix"]
+
+    def test_the_final_checks_record_goes_by_the_ordinary_commands_not_mutation(self) -> None:
+        self.to_fix_approval()
+        act = self.fix_stage({"app.py": FIXED})
+        # The mutation command exits non-zero for its survivors, and the check's own exit code is its.
+        self.run_final(act)
+        self.assertEqual("passed", self.saved()["final_check"]["result"])
+        (entry,) = self.fix_records()
+        self.assertEqual(("pass", []), (entry["result"], entry["rules"]))
+
+    def test_a_failed_mutation_row_does_not_fail_an_ordinary_command_with_no_row(self) -> None:
+        self.to_fix_approval()
+        act = self.fix_stage({"app.py": FIXED})
+        *_, mutating = act["commands"]
+        proc = subprocess.run(mutating, shell=True, cwd=str(self.root), capture_output=True)
+        self.assertEqual(1, proc.returncode)
+        # Only the mutation command has a row: its exit code is the check's, and the ordinary commands have none.
+        write_result_for(act, {"exit_code": 1, "commands": [{"command": mutating, "exit_code": 1}]})
+        code, out = run_cli("done", "--root", str(self.root), "--launch-id", act["launch_id"])
+        self.assertEqual((0, "done"), (code, out.get("action")), out)
+        run = self.saved()
+        self.assertEqual(("passed", 0), (run["final_check"]["result"], run["final_check"]["exit_code"]))
+        self.assertNotIn("check_failure", [lo["kind"] for lo in run["leftovers"]])
+        self.assertEqual("pass", self.fix_records()[0]["result"])
+
     def test_a_failing_plan_check_is_still_the_final_checks_failure(self) -> None:
         self.to_fix_approval()
         act = self.fix_stage({"app.py": FIXED})
@@ -203,6 +232,7 @@ class FinalMutationTests(unittest.TestCase):
         run = self.saved()
         self.assertEqual("failed", run["final_check"]["result"])
         self.assertEqual([{"command": PLAN_CHECK, "exit_code": 3}], run["final_check"]["failed"])
+        self.assertEqual(("fail", ["G9"]), (self.fix_records()[0]["result"], self.fix_records()[0]["rules"]))
         self.assertEqual(["check_failure", "mutation_survivor"], [lo["kind"] for lo in run["leftovers"]])
         self.assertIn("落ちた（1 件を残りにした。作り直していない）", self.report())
 

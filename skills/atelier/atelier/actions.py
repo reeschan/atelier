@@ -370,12 +370,23 @@ def _final_mutation(run_root: Path, run: dict[str, Any], results_dir: str) -> li
     return filled
 
 
+def _unreported_exit_code(result: dict[str, Any], mutation_commands: set[str]) -> Any:
+    """The exit code that stands for the commands with no row of their own in a check's result: the check's own exit
+    code, unless a mutation command's own row shows it failed. The check's exit code may then be that command's, and a
+    mutation command's exit code counts for nothing, so 0 stands for them."""
+    rows = [c for c in result.get("commands") or [] if isinstance(c, dict)]
+    if any(str(c.get("command")) in mutation_commands and c.get("exit_code") for c in rows):
+        return 0
+    return result.get("exit_code")
+
+
 def _without_final_mutation(
     result: dict[str, Any], mutation_commands: set[str], others: list[str]
 ) -> dict[str, Any]:
     """The final check's result without the mutation commands: their rows are dropped and their exit codes count for
     nothing. A result judged on locked cases (judge_final) already has the right exit code. For the rest it is the first
-    failing other command's, else the check's own exit code when another command has no row of its own, else 0."""
+    failing other command's, else, when another command has no row of its own, the exit code that stands for it
+    (_unreported_exit_code), else 0."""
     rows = [c for c in result.get("commands") or [] if isinstance(c, dict) and str(c.get("command")) not in mutation_commands]
     if "cases" in result:
         return {**result, "commands": rows}
@@ -384,11 +395,25 @@ def _without_final_mutation(
     unreported = [c for c in others if c not in reported]
     if failing:
         code = failing[0]["exit_code"]
-    elif unreported and result.get("exit_code"):
-        code = result["exit_code"]
+    elif unreported:
+        code = _unreported_exit_code(result, mutation_commands) or 0
     else:
         code = 0
     return {**result, "commands": rows, "exit_code": code}
+
+
+def ordinary_final_result(
+    run: dict[str, Any], result: dict[str, Any], commands: list[str] | None = None
+) -> dict[str, Any]:
+    """The final check's result as its ordinary commands left it: without the rows and the exit code of the final
+    check's mutation run (_without_final_mutation) when it ran one, else the result as it is. commands are the check's
+    commands (by default the final check's). The check's record and finish_final_check both go by it."""
+    kept = run.get("final_mutation")
+    if not isinstance(kept, dict) or not kept.get("commands") or kept.get("result"):
+        return result
+    drop = {str(c) for c in kept["commands"]}
+    given = list(commands if commands is not None else check_commands(run, "final"))
+    return _without_final_mutation(result, drop, [c for c in given if c not in drop])
 
 
 def _settle_final_mutation(run: dict[str, Any]) -> None:
@@ -437,7 +462,7 @@ def finish_final_check(run: dict[str, Any], result: dict[str, Any] | None, comma
     drop = {str(c) for c in kept["commands"]}
     given = list(commands if commands is not None else check_commands(run, "final"))
     others = [c for c in given if c not in drop]
-    cleaned = None if result is None else _without_final_mutation(result, drop, others)
+    cleaned = None if result is None else ordinary_final_result(run, result, given)
     if cleaned is not None and not others and not cleaned.get("cases"):
         cleaned = None
     _finish_final_check(run, cleaned, others, before_done=lambda: _settle_final_mutation(run))
@@ -570,14 +595,14 @@ def judge_final(run_root: Path, run: dict[str, Any], pending: dict[str, Any], re
     run; one that did not pass fails the final check. The other commands stay in "commands". Returns the result with
     "exit_code" (the first failed other command's, else 1 when a case did not pass, else 0), "commands_passed" (the
     other commands passed) and "cases": each case -> {"end", "command", "items", "why"}. When another command the check
-    ran (pending["commands"]) has no exit code of its own in the result, the check's own exit code stands for it.
+    ran (pending["commands"]) has no exit code of its own in the result, the check's own exit code stands for it, unless
+    the final check's mutation run failed in its own row (_unreported_exit_code).
     """
     final = pending.get("final") or {}
     groups = [g for g in final.get("groups") or [] if isinstance(g, dict)]
     # The final check's one mutation run is not part of the judgement: its exit code counts for nothing.
-    acceptance_commands = {str(g.get("command")) for g in groups} | {
-        str(c) for c in (run.get("final_mutation") or {}).get("commands") or []
-    }
+    mutating = {str(c) for c in (run.get("final_mutation") or {}).get("commands") or []}
+    acceptance_commands = {str(g.get("command")) for g in groups} | mutating
     given = [c for c in result.get("commands") or [] if isinstance(c, dict)]
     rest = [c for c in given if str(c.get("command")) not in acceptance_commands]
     failing = [c for c in rest if c.get("exit_code")]
@@ -586,7 +611,7 @@ def judge_final(run_root: Path, run: dict[str, Any], pending: dict[str, Any], re
     scheduled = [str(c) for c in pending.get("commands") or [] if str(c) not in acceptance_commands]
     reported = {str(c.get("command")) for c in rest}
     unreported = [c for c in scheduled if c not in reported] if pending.get("commands") else [] if given else [None]
-    rest_code = failing[0]["exit_code"] if failing else result.get("exit_code") if unreported else 0
+    rest_code = failing[0]["exit_code"] if failing else (_unreported_exit_code(result, mutating) or 0) if unreported else 0
     locked = locks.locked_cases(run)
     ids = list(locked)
     group_of = {str(rid): g for g in groups for rid in g.get("requirements") or []}
@@ -633,8 +658,9 @@ def _make_final_check(run_root: Path, run: dict[str, Any]) -> dict[str, Any] | N
         return _check_action(run_root, run, "final", [*commands, *mutating])
     runs = [g["command"] for g in final["groups"]]
     commands = [*runs, *[c for c in commands if c not in runs]]
-    if not commands:
-        # The cases cannot be run (no acceptance command or file): each is left over as missing.
+    if not commands and not mutating:
+        # The cases cannot be run (no acceptance command or file): each is left over as missing. With a mutation
+        # command to run, the check below runs it alone, and judge_final still finds every case missing.
         run.pop("final_mutation", None)
         finish_final_check(run, judge_final(run_root, run, {"final": final}, {"exit_code": 0, "commands": []}), [])
         return None
@@ -2098,10 +2124,15 @@ def hidden_types_file(run_root: Path, run: dict[str, Any]) -> Path | None:
 
 
 def hidden_type_errors(run_root: Path, run: dict[str, Any], scenarios: Any) -> list[str]:
-    """The planner's hidden case types against its plan's scenarios ([] when the run has them off or they are right).
-    The errors name the requirement, the type and the column, never the type's content."""
+    """The planner's hidden case types against its plan's scenarios ([] when they are right). The errors name the
+    requirement, the type and the column, never the type's content. A run with them off reads no types file, and each
+    requirement's spare_count must be 0 (the planner is told so)."""
     if not hidden_on(run):
-        return []
+        return [
+            f"要件 {sc.get('id')} の spare_count が {sc['spare_count']} です。この run は控え (hidden_cases) を使わないので、0 にしてください。"
+            for sc in (scenarios if isinstance(scenarios, list) else [])
+            if isinstance(sc, dict) and _is_count(sc.get("spare_count")) and sc["spare_count"] > 0
+        ]
     return hidden.check_types_file(hidden.types_path(Path(run_root), run["run_id"]), scenarios)
 
 
@@ -2199,8 +2230,14 @@ def make_hidden_check(run_root: Path, run: dict[str, Any], targets: list[dict[st
     groups: list[dict[str, Any]] = []
     for file, rids in files.items():
         shown = [case for rid in rids for case in _shown_cases(run, rid)]
-        before = hidden.untracked(run_root, _hidden_folder(file))
-        rel, problems = hidden.write_case_file(run_root, file, shown, [case for rid in rids for case in rows[rid]])
+        before = hidden.files_before(run_root, _hidden_folder(file))
+        rel, problems = hidden.write_case_file(
+            run_root,
+            file,
+            shown,
+            [case for rid in rids for case in rows[rid]],
+            groups=[(_shown_cases(run, rid), rows[rid]) for rid in rids],
+        )
         label = "要件 " + ", ".join(rids)
         if rel is None:
             notes += [f"{label}: {p}" for p in problems]
@@ -2223,8 +2260,14 @@ def make_hidden_check(run_root: Path, run: dict[str, Any], targets: list[dict[st
             "requirements": list(rids),
             "before": before,
         })
-    out_dir.mkdir(parents=True, exist_ok=True)
-    values = hidden.write_values(base, check_id, seed, rows) if rows else None
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        values = hidden.write_values(base, check_id, seed, rows) if rows else None
+    except BaseException:
+        # No check is kept for this attempt, so the hidden copies it wrote go too: a retry writes them anew.
+        for group in groups:
+            hidden.remove_case_file(run_root, group["file"], group["before"])
+        raise
     return {
         "action": "check",
         "commands": [g["command"] for g in groups],
@@ -2267,8 +2310,13 @@ def judge_hidden(run_root: Path, run: dict[str, Any], pending: dict[str, Any]) -
     files are then compared with the lock commit. A file left over that could not be removed, or a locked file that
     differs (put back), is a fault of the mechanism ("fault"), not a worker's failure.
 
+    A requirement's hidden cases run once, whichever of its PBIs they are laid on: their hidden and hidden_failed counts
+    go on the first of those PBIs only, so the run's totals (the records, hidden.report_lines) count each case once. A
+    failure fails every one of those PBIs.
+
     Returns {"fault", "pbis" (PBI -> shown, hidden, hidden_failed, for the PBIs whose hidden cases ran),
-    "failed_pbis", "notes"}. Nothing in it holds a value or a type.
+    "failed_pbis", "failed_requirements" (each failed PBI -> the requirements whose hidden cases it failed), "notes"}.
+    Nothing in it holds a value or a type.
     """
     run_root = Path(run_root)
     info = pending.get("hidden") or {}
@@ -2312,19 +2360,25 @@ def judge_hidden(run_root: Path, run: dict[str, Any], pending: dict[str, Any]) -
     if changed:
         fault.append("控えを流した後に、鍵のファイルが鍵のコミットと違った（鍵のコミットの中身に戻した）: " + ", ".join(restored or changed))
     pbis: dict[str, dict[str, int]] = {}
+    failed_requirements: dict[str, list[str]] = {}
     for target in info.get("targets") or []:
         rid = str(target.get("requirement"))
         if not ran.get(rid):
             continue
-        for pid in target.get("pbis") or []:
-            entry = pbis.setdefault(str(pid), {"shown": 0, "hidden": 0, "hidden_failed": 0})
+        for index, pid in enumerate(str(p) for p in target.get("pbis") or []):
+            entry = pbis.setdefault(pid, {"shown": 0, "hidden": 0, "hidden_failed": 0})
             entry["shown"] += len(_shown_cases(run, rid))
-            entry["hidden"] += ran[rid]
-            entry["hidden_failed"] += failed.get(rid, 0)
+            if index == 0:
+                entry["hidden"] += ran[rid]
+                entry["hidden_failed"] += failed.get(rid, 0)
+            if failed.get(rid) and rid not in failed_requirements.setdefault(pid, []):
+                failed_requirements[pid].append(rid)
+    failed_requirements = {pid: rids for pid, rids in failed_requirements.items() if rids}
     return {
         "fault": fault,
         "pbis": pbis,
-        "failed_pbis": [pid for pid, entry in pbis.items() if entry["hidden_failed"]],
+        "failed_pbis": [pid for pid in pbis if pid in failed_requirements],
+        "failed_requirements": failed_requirements,
         "notes": notes,
     }
 

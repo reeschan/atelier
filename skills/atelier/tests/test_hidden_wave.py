@@ -88,9 +88,9 @@ def types_file(*kinds: dict) -> dict:
     return {"schema": hidden.SCHEMA, "requirements": {"R1": list(kinds)}}
 
 
-def hidden_plan(spare: int = 1) -> dict:
+def hidden_plan(spare: int = 1, shared: bool = False) -> dict:
     """Acceptance PBI-1 writes R1's tests and stub PBI-2 places app.add. Build PBI-3 holds every case of R1; build
-    PBI-4 holds none and needs nothing; build PBI-5 needs PBI-3."""
+    PBI-4 holds none and needs nothing; build PBI-5 needs PBI-3. With shared, PBI-4 holds R1's last case."""
     acc = {**make_pbi("PBI-1", targets=[TEST_FILE]), "kind": "acceptance", "checks": [PBI_CHECK]}
     stub = {**make_pbi("PBI-2", targets=["app.py"]), "kind": "stub", "checks": [PBI_CHECK]}
     build = {**make_pbi("PBI-3", depends_on=["PBI-1", "PBI-2"], targets=["app.py"]), "checks": [PBI_CHECK]}
@@ -104,7 +104,10 @@ def hidden_plan(spare: int = 1) -> dict:
         "text": "要件 R1",
         "mode": "normal",
         "gherkin": GHERKIN,
-        "cases": [{"id": cid, "values": {"a": a, "b": b, "sum": s}, "pbi": "PBI-3", "needs": []} for cid, a, b, s in SHOWN],
+        "cases": [
+            {"id": cid, "values": {"a": a, "b": b, "sum": s}, "pbi": "PBI-4" if shared and cid == SHOWN[-1][0] else "PBI-3", "needs": []}
+            for cid, a, b, s in SHOWN
+        ],
         "spare_count": spare,
     }]
     return obj
@@ -162,11 +165,12 @@ class HiddenWaveTests(unittest.TestCase):
         write_result_for(act, obj)
         return run_cli("done", "--root", str(self.root), "--launch-id", act["launch_id"])
 
-    def lock_and_launch(self, *, tmpl: bool | None = None, types: dict | None = None) -> dict:
-        """Approve the plan, build the acceptance stage, pass the Red check and the review, lock, and give back the
-        launch of the first build wave (PBI-3 and PBI-4)."""
+    def lock_and_launch(self, *, tmpl: bool | None = None, types: dict | None = None, shared: bool = False) -> dict:
+        """Approve the plan (spare_count 0 when hidden cases are off), build the acceptance stage, pass the Red check
+        and the review, lock, and give back the launch of the first build wave (PBI-3 and PBI-4)."""
         act = self.to_planner(tmpl)
-        code, ask = self.return_plan(act, hidden_plan(), types if types is not None else (None if tmpl is False else types_file(TYPE)))
+        obj = hidden_plan(spare=0 if tmpl is False else 1, shared=shared)
+        code, ask = self.return_plan(act, obj, types if types is not None else (None if tmpl is False else types_file(TYPE)))
         self.assertEqual((0, "plan_approval"), (code, ask.get("kind")), ask)
         code, act = run_cli("answer", "--root", str(self.root), "--choice", "approve")
         self.assertEqual(0, code, act)
@@ -270,8 +274,14 @@ class HiddenWaveTests(unittest.TestCase):
         run = saved(self.root)
         self.assertEqual((False, "テンプレートで切った"), (run["hidden_cases"], run["hidden_reason"]))
         self.assertEqual("off", types_line(act))
+        # The planner is told to set every spare_count to 0, so a positive one is refused (no types file is asked for).
+        code, out = self.return_plan(act, hidden_plan(spare=1), None)
+        self.assertEqual(2, code, out)
+        self.assertIn("要件 R1 の spare_count が 1 です", out["error"])
+        self.assertNotIn("控えの型のファイルがありません", out["error"])
+        self.assertEqual("planning", saved(self.root)["state"])
         # The planner's types are not read when hidden cases are off, so the plan goes on without a types file.
-        code, ask = self.return_plan(act, hidden_plan(), None)
+        code, ask = self.return_plan(act, hidden_plan(spare=0), None)
         self.assertEqual((0, "plan_approval"), (code, ask.get("kind")), ask)
         self.assertIn("| 控え (hidden_cases) | 切り | テンプレートで切った |", Path(ask["draft"]).read_text(encoding="utf-8"))
 
@@ -390,6 +400,38 @@ class HiddenWaveTests(unittest.TestCase):
         self.assertEqual("passed", state.get_pbi(saved(self.root), "PBI-3")["status"])
         self.assertEqual([("PBI-3", 0)], [(r["pbi"], r["hidden_failed"]) for r in self.records()])
         self.assertEqual(2, len(self.spied()))
+        self.assert_hidden_file_gone()
+
+    def test_a_failed_attempt_to_make_the_hidden_check_takes_its_hidden_copy_away(self) -> None:
+        self.build(self.lock_and_launch(), BUILT)
+        with patch.object(hidden, "write_values", side_effect=OSError("disk full")):
+            code, out = run_cli("drive", "--root", str(self.root))
+        self.assertEqual(2, code, out)
+        self.assertIn("hidden: disk full", out["error"])
+        # The copy this attempt wrote is gone, so the next attempt makes it anew and runs it.
+        self.assert_hidden_file_gone()
+        nxt = drive(self.root)
+        self.assertEqual(["PBI-5"], pbis_of(nxt))
+        self.assertEqual([("PBI-3", 1, 0)], [(r["pbi"], r["hidden"], r["hidden_failed"]) for r in self.records()])
+        self.assertEqual(1, len(self.spied()))
+        self.assert_hidden_file_gone()
+
+    def test_a_requirement_shared_by_two_pbis_counts_its_hidden_cases_once_and_fails_both(self) -> None:
+        check = self.build(self.lock_and_launch(shared=True), HARDCODED)
+        self.assertEqual("wave", check.get("stage"))
+        drive(self.root)
+        run = saved(self.root)
+        # R1's one hidden case ran once: its counts are on the line of one of its PBIs only (the first in the wave), and
+        # both PBIs that hold R1 failed with it.
+        lines = self.records()
+        self.assertEqual({"PBI-3", "PBI-4"}, {r["pbi"] for r in lines})
+        self.assertEqual(
+            [(3, 1, 1, True), (3, 0, 0, True)],
+            [(r["shown"], r["hidden"], r["hidden_failed"], r["sent_back"]) for r in lines],
+        )
+        self.assertEqual(("carried", "carried"), (state.get_pbi(run, "PBI-3")["status"], state.get_pbi(run, "PBI-4")["status"]))
+        self.assertEqual(["R1"], run["hidden_sent_back_requirements"])
+        self.assertIn("控えのケース 1 件、控えで落ちた 1 件、差し戻し 2 回", hidden.report_lines(self.records())[0])
         self.assert_hidden_file_gone()
 
     def test_without_hidden_cases_a_hardcoded_build_passes_the_wave_as_before(self) -> None:
