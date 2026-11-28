@@ -55,12 +55,14 @@ KIND_LABELS = {
     "e2e_failure": "E2E の失敗",
     "fix_open": "修正の作業者が直せなかった",
     "unlock_failed": "鍵を外す修正を確かめられなかった",
+    "mutation_survivor": "Mutation の生き残り",
 }
 TRIED = {
     "check_failure": "修正の段を 1 回回した後の最後の検査で落ちた（作り直していない）",
     "e2e_failure": "修正の段を 1 回回した後の最後の検査で E2E が落ちた（作り直していない）",
     "fix_open": "修正の段の作業者が直せず、open で返した",
     "unlock_failed": "鍵を外す修正を確かめられず、鍵のファイルを鍵のコミットの中身に戻した",
+    "mutation_survivor": "修正の段の後の最後の検査で Mutation の生き残りが残った",
 }
 OPTIONS = ["次の run で PBI にして直す", "見送る（backlog に残す）"]
 RECOMMENDATION = "次の run の計画で PBI にして直す"
@@ -248,7 +250,7 @@ def make_entry(root: Path, run: dict[str, Any], leftover: dict[str, Any]) -> dic
         "recommendation": RECOMMENDATION,
         "affects": {
             "pbis": _union(a.get("pbis") or [] for a in affects),
-            "files": _union(a.get("files") or [] for a in affects),
+            "files": _union([*(a.get("files") or [] for a in affects), [leftover["file"]] if leftover.get("file") else []]),
         },
         "source": {
             "record": f"run.json の leftovers の {leftover.get('id')}",
