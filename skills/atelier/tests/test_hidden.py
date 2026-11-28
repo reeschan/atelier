@@ -25,7 +25,7 @@ SKILLS_DIR = Path(__file__).resolve().parent.parent
 if str(SKILLS_DIR) not in sys.path:
     sys.path.insert(0, str(SKILLS_DIR))
 
-from atelier import acceptance, hidden, locks  # noqa: E402
+from atelier import acceptance, hidden, locks, state  # noqa: E402
 
 
 def scenario(rid="R1", mode="normal", spare=1, cases=None):
@@ -318,6 +318,87 @@ class WriteCaseFileTests(unittest.TestCase):
         self.assertIsNone(rel)
         self.assertTrue(problems)
 
+    def test_structured_fixed_values_are_python_literals_in_python(self):
+        (self.root / "acceptance" / "test_r1.py").write_text(PYTEST, encoding="utf-8")
+        kind = {"a": "int -9..9", "b": [None, True], "sum": {"value": {"k": None}}}
+        rows, problems = hidden.generate([kind], self.shown, 3)
+        self.assertEqual(problems, [])
+        rel, problems = hidden.write_case_file(self.root, "acceptance/test_r1.py", self.shown, rows)
+        self.assertEqual(problems, [])
+        made = (self.root / rel).read_text(encoding="utf-8")
+        compile(made, "test_r1_hidden.py", "exec")
+        self.assertIn(f'("{rows[0]["id"]}", {rows[0]["values"]["a"]}, [None, True], {{"k": None}})', made)
+        self.assertNotIn("null", made)
+
+    def test_structured_fixed_values_are_json_literals_elsewhere(self):
+        text = 'test.each([\n  ["R1-1", 1, 2, 3],\n  ["R1-2", 2, 2, 4],\n])("add %s", (id, a, b, sum) => {});\n'
+        (self.root / "acceptance" / "r1.test.js").write_text(text, encoding="utf-8")
+        rows, _ = hidden.generate([{"a": "int -9..9", "b": [None, True], "sum": "=a"}], self.shown, 3)
+        rel, problems = hidden.write_case_file(self.root, "acceptance/r1.test.js", self.shown, rows)
+        self.assertEqual(problems, [])
+        self.assertIn(", [null, true], ", (self.root / rel).read_text(encoding="utf-8"))
+
+    def test_one_entry_without_a_comma_becomes_several_entries(self):
+        text = (
+            "import pytest\n\n\n"
+            '@pytest.mark.parametrize("case_id, a, b, total", [\n'
+            '    pytest.param("R1-1", 1, 2, 3, id="R1-1")\n'
+            "])\n"
+            "def test_add(case_id, a, b, total):\n"
+            "    assert a + b == total\n"
+        )
+        (self.root / "acceptance" / "test_r1.py").write_text(text, encoding="utf-8")
+        shown = self.shown[:1]
+        rows, _ = hidden.generate([GOOD_TYPE] * 3, shown, 5)
+        rel, problems = hidden.write_case_file(self.root, "acceptance/test_r1.py", shown, rows)
+        self.assertEqual(problems, [])
+        made = (self.root / rel).read_text(encoding="utf-8")
+        compile(made, "test_r1_hidden.py", "exec")
+        entries = [line.strip() for line in made.splitlines() if line.strip().startswith("pytest.param(")]
+        self.assertEqual(len(entries), 3)
+        self.assertTrue(all(e.endswith(",") for e in entries[:-1]))
+        self.assertFalse(entries[-1].endswith(","))
+
+    def test_two_requirements_in_one_feature_file_keep_their_own_outlines(self):
+        text = (
+            "Feature: math\n"
+            "  Scenario Outline: add <id>\n"
+            "    When add <a> and <b>\n"
+            "    Then the sum is <sum>\n"
+            "    Examples:\n"
+            "      | id   | a | b | sum |\n"
+            "      | R1-1 | 1 | 2 | 3   |\n"
+            "      | R1-2 | 2 | 2 | 4   |\n"
+            "\n"
+            "  Scenario Outline: times <id>\n"
+            "    When multiply <a> and <b>\n"
+            "    Then the product is <product>\n"
+            "    Examples:\n"
+            "      | id   | a | b | product |\n"
+            "      | R2-1 | 3 | 4 | 12      |\n"
+        )
+        (self.root / "acceptance" / "math.feature").write_text(text, encoding="utf-8")
+        shown2 = [{"id": "R2-1", "values": {"a": 3, "b": 4, "product": 12}}]
+        rows1, _ = hidden.generate([GOOD_TYPE] * 2, self.shown, 1)
+        rows2, _ = hidden.generate([{"a": "int 1..9", "b": "int 1..9", "product": "=a*b"}], shown2, 2)
+        rel, problems = hidden.write_case_file(
+            self.root, "acceptance/math.feature", [*self.shown, *shown2], [*rows1, *rows2],
+            groups=[(self.shown, rows1), (shown2, rows2)],
+        )
+        self.assertEqual(problems, [])
+        made = (self.root / rel).read_text(encoding="utf-8")
+        add, times = made.split("Scenario Outline: times")
+        for row in rows1:
+            v = row["values"]
+            self.assertIn(f"| {row['id']} | {v['a']} | {v['b']} | {v['sum']}", add)
+            self.assertNotIn(row["id"], times)
+        for row in rows2:
+            self.assertIn(f"| {row['id']} | ", times)
+            self.assertNotIn(row["id"], add)
+        for cid in ("R1-1", "R1-2", "R2-1"):
+            self.assertNotIn(f"| {cid} |", made)
+        self.assertIn("| id   | a | b | product |", times)
+
 
 class RemoveCaseFileTests(unittest.TestCase):
     def setUp(self):
@@ -370,6 +451,38 @@ class RemoveCaseFileTests(unittest.TestCase):
         self.assertEqual(hidden.remove_case_file(self.root, "acceptance/test_r1.py", []), ["acceptance/test_r1.py"])
         self.assertTrue((self.root / "acceptance" / "test_r1.py").exists())
 
+    def test_an_ignored_file_that_was_there_before_is_kept(self):
+        cache = self.root / "acceptance" / "__pycache__" / "test_r1_hidden.cpython-312.pyc"
+        cache.parent.mkdir()
+        cache.write_bytes(b"an earlier run's cache")
+        before = hidden.files_before(self.root, "acceptance")
+        self.assertEqual(before, ["acceptance/__pycache__/test_r1_hidden.cpython-312.pyc", "acceptance/notes.txt"])
+        shown = [{"id": c["id"], "values": c["values"]} for c in scenario()["cases"]]
+        rows, _ = hidden.generate([GOOD_TYPE], shown, 1)
+        rel, _ = hidden.write_case_file(self.root, "acceptance/test_r1.py", shown, rows)
+        new_cache = cache.parent / "test_r1_hidden.cpython-312-pytest-8.pyc"
+        new_cache.write_bytes(b"this run's cache")
+        self.assertEqual(hidden.remove_case_file(self.root, rel, before), [])
+        self.assertTrue(cache.exists())
+        self.assertFalse(new_cache.exists())
+        self.assertFalse((self.root / rel).exists())
+
+    def test_an_ignored_hidden_file_that_stays_is_named(self):
+        (self.root / ".gitignore").write_text("__pycache__/\n*_hidden.py\n", encoding="utf-8")
+        before, rel = self.make()
+        self.assertEqual(hidden.untracked(self.root, "acceptance"), ["acceptance/notes.txt"])
+        target = (self.root / rel).resolve()
+        real_unlink = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if Path(path).resolve() == target:
+                raise PermissionError("in use")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            self.assertEqual(hidden.remove_case_file(self.root, rel, before), [rel])
+        self.assertTrue(target.exists())
+
 
 class PlacesTests(unittest.TestCase):
     def test_base_dir_and_types_path(self):
@@ -387,6 +500,19 @@ class PlacesTests(unittest.TestCase):
                 # Inside .git, which is not part of the work tree.
                 parts = Path(os.path.relpath(base.resolve(), root.resolve())).parts
                 self.assertEqual(parts[0], ".git", parts)
+
+    def test_a_configured_folder_inside_the_work_tree_is_refused(self):
+        with tempfile.TemporaryDirectory() as repo:
+            root = Path(repo)
+            init_repo(root)
+            for inside in (root, root / "acceptance" / "secret"):
+                with patch.dict(os.environ, {hidden.HOME_ENV: str(inside)}):
+                    with self.assertRaises(state.StateError):
+                        hidden.base_dir(root, "run-1")
+                    with self.assertRaises(state.StateError):
+                        hidden.types_path(root, "run-1")
+            with patch.dict(os.environ, {hidden.HOME_ENV: str(root / ".git" / "hidden-home")}):
+                self.assertEqual(hidden.base_dir(root, "run-1"), root / ".git" / "hidden-home" / "run-1")
 
 
 class RecordTests(unittest.TestCase):
