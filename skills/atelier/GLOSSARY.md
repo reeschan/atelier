@@ -9,7 +9,7 @@ The session the user talks to. It launches every model role at depth 1 when the 
 _Avoid_: main agent, parent session
 
 **Conductor (進行役)**:
-The script that holds a run's state and gives the next action. It is not a model.
+The script that holds a run's state and gives the next action, by walking the run's flow definition. It is not a model.
 _Avoid_: orchestrator, scheduler, dispatcher
 
 **Surveyor (調べる役)**:
@@ -173,9 +173,37 @@ A PBI the planner flags as needing care. Only the user decides it is sensitive, 
 
 ## Flow
 
+**Flow definition (フロー定義)**:
+The data that lists a run's stages, where each outcome of a stage leads, the flow rules, and where an interrupt's answers lead. A run keeps a copy of the one it started with and follows that copy to the end.
+_Avoid_: workflow file, pipeline, state table
+
 **Stage (工程)**:
-One fixed step of a run, in this order: OMM scan, survey, grill, plan, approve, data preparation, (with `acceptance_first` on) acceptance tests, Red check, the planner's confirmation and the lock, then build and check in waves, E2E PBIs, final review, E2E, retrospective (the triage), fix-list approval, fix stage (once), final check, report.
-_Avoid_: 段, phase, episode
+One node of a flow definition: a stage kind, its display name, and where each of its outcomes leads. The default flow has these stages, in this order: OMM scan, survey, grill, plan, approve, data preparation, (with `acceptance_first` on) acceptance tests, Red check, the planner's confirmation and the lock, then build and check in waves, E2E PBIs, final review, E2E, retrospective (the triage), fix-list approval, fix stage (once), final check, report.
+_Avoid_: 段, phase, episode, state
+
+**Stage kind (工程の型)**:
+What a stage does. It declares the outcomes it can give, the approvals it needs or gives, what it takes in and gives out, and the parts it needs; a flow definition cannot change these.
+_Avoid_: stage type, handler, step
+
+**Outcome (結果の名前)**:
+The name a stage kind gives when its stage is over, which the flow definition turns into the next stage.
+_Avoid_: event, transition name
+
+**Engine (エンジン)**:
+The part of the conductor that walks a flow definition without knowing any stage's name. It keeps the approvals, how many times each stage was entered, the interrupts and the never rules.
+_Avoid_: runtime, state machine, core
+
+**Interrupt (割り込み)**:
+A question that can come from any stage but the report: the budget, a broken plan, a sensitive candidate, the template switch or a guard rule. Going on returns to the stage it came from and does not count as entering it again.
+_Avoid_: cross-cutting state, side question
+
+**Never rule (never の規則)**:
+Something a run must never do. Engine rules follow from what stage kinds declare and cannot be removed from a flow definition; flow rules (how many times a stage may be entered, which stage may not follow which) are written in the flow definition.
+_Avoid_: invariant, constraint
+
+**Part (部品)**:
+A piece with fixed inputs and outputs that stages use, such as the lock, the retrospective list, the backlog, hidden cases and Mutation. The template turns some parts on or off.
+_Avoid_: component, module, plugin
 
 **E2E (E2E の段)**:
 The stage after the final review that runs the plan's E2E commands once, with the specs the E2E PBIs added. A failure goes on the retrospective list as an E2E failure (the command and the end of its output); it never sends the run back to fixing. With no E2E command the stage is skipped, and the report says so.
