@@ -178,7 +178,7 @@ The data that lists a run's stages, where each outcome of a stage leads, the flo
 _Avoid_: workflow file, pipeline, state table
 
 **Stage (工程)**:
-One node of a flow definition: a stage kind, its display name, and where each of its outcomes leads. The default flow has these stages, in this order: OMM scan, survey, grill, plan, approve, data preparation, (with `acceptance_first` on) acceptance tests, Red check, the planner's confirmation and the lock, then build and check in waves, E2E PBIs, final review, E2E, retrospective (the triage), fix-list approval, fix stage (once), final check, report.
+One node of a flow definition: a stage kind, its display name, and where each of its outcomes leads. The default flow has 25 stages, from survey to the report and done; its diagram shows their order and branches (for example, the OMM scan comes only when survey finds no usable cache, and the acceptance stages only with `acceptance_first` on).
 _Avoid_: 段, phase, episode, state
 
 **Stage kind (工程の型)**:
@@ -194,7 +194,7 @@ The part of the conductor that walks a flow definition without knowing any stage
 _Avoid_: runtime, state machine, core
 
 **Interrupt (割り込み)**:
-A question that can come from any stage but the report: the budget, a broken plan, a sensitive candidate, the template switch or a guard rule. Going on returns to the stage it came from and does not count as entering it again.
+A question that can come from any stage but the report and done: the budget, a broken plan, a sensitive candidate, the template switch or a guard rule. Going on returns to the stage it came from and does not count as entering it again.
 _Avoid_: cross-cutting state, side question
 
 **Never rule (never の規則)**:
