@@ -1,0 +1,15 @@
+Checking spec: AtelierFlow.tla
+  Extends: Naturals
+  Variables: st, acc, mut, specOk, planOk, fixOk, needData, dataReady, nReview, nFix, nMut, finalStarted, ret, byAnswer
+  Invariants: 12
+
+  Computing initial states...
+  Found 4 initial states
+  Starting exploration (limit: 1000000 states)...
+  Exploring states...
+Model checking complete. No errors found.
+
+  Reachable states: 464
+  Transitions: 914
+  Max depth: 17
+  Time: 0.030s
